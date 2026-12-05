@@ -3,8 +3,15 @@
 #property version   "1.06"
 #property description "Deriv MT5 Multi-Timeframe Market Data Bridge"
 
+#include <Trade/Trade.mqh>
+
+CTrade trade;
+
 input string BackendURL = "http://127.0.0.1:8000";
 input int CandleCount = 100;
+input ulong MagicNumber = 20261205;
+input int MaxDeviationPoints = 20;
+input bool EnableTradeExecution = false;
 
 ENUM_TIMEFRAMES timeframes[5] =
 {
