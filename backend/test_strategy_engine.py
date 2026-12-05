@@ -154,15 +154,37 @@ from app.services.strategy_engine import identify_m15_setup
 
 
 # Test potential BUY setup
+
 bullish_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
         "current_structure": "BULLISH"
     },
     "premium_discount": {
         "current_zone": "DISCOUNT"
     },
+    "liquidity": {
+        "sweeps": [
+            {
+                "direction": "BULLISH",
+                "liquidity": "SELL_SIDE",
+                "sweep_index": 96,
+            }
+        ],
+        "inducements": [],
+    },
+    "order_blocks": [
+        {
+            "direction": "BULLISH",
+            "invalidated": False,
+            "fully_mitigated": False,
+            "bos_index": 97,
+        }
+    ],
+    "fair_value_gaps": [],
 }
+
 
 buy_result = identify_m15_setup(
     market_bias="BULLISH",
@@ -177,15 +199,36 @@ assert buy_result["setup"] == "POTENTIAL_BUY"
 
 
 # Test potential SELL setup
+
 bearish_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
         "current_structure": "BEARISH"
     },
     "premium_discount": {
         "current_zone": "PREMIUM"
     },
+    "liquidity": {
+        "sweeps": [
+            {
+                "direction": "BEARISH",
+                "liquidity": "BUY_SIDE",
+                "sweep_index": 96,
+            }
+        ],
+        "inducements": [],
+    },
+    "order_blocks": [],
+    "fair_value_gaps": [
+        {
+            "direction": "BEARISH",
+            "formation_index": 97,
+            "filled": False,
+        }
+    ],
 }
+
 
 sell_result = identify_m15_setup(
     market_bias="BEARISH",
@@ -392,15 +435,7 @@ strategy_smc = {
     "H4": {"success": True},
     "H1": {"success": True},
 
-    "M15": {
-        "success": True,
-        "market_structure": {
-            "current_structure": "BULLISH"
-        },
-        "premium_discount": {
-            "current_zone": "DISCOUNT"
-        },
-    },
+    "M15": bullish_smc,
 
     "M5": {
         "success": True,
@@ -454,3 +489,104 @@ print(incomplete_result)
 assert incomplete_result["success"] is False
 
 print("\nIncomplete data test passed!")
+
+
+# Test stale liquidity sweep rejection
+stale_sweep_smc = {
+    **bullish_smc,
+    "liquidity": {
+        "sweeps": [
+            {
+                "direction": "BULLISH",
+                "liquidity": "SELL_SIDE",
+                "sweep_index": 70,
+            }
+        ],
+        "inducements": [],
+    },
+}
+
+stale_result = identify_m15_setup("BULLISH", stale_sweep_smc)
+
+assert stale_result["setup"] == "NO_SETUP"
+print("Stale liquidity sweep rejection passed!")
+
+
+# Test invalidated order block rejection
+invalid_ob_smc = {
+    **bullish_smc,
+    "order_blocks": [
+        {
+            "direction": "BULLISH",
+            "invalidated": True,
+            "fully_mitigated": False,
+            "bos_index": 97,
+        }
+    ],
+}
+
+invalid_ob_result = identify_m15_setup("BULLISH", invalid_ob_smc)
+
+assert invalid_ob_result["setup"] == "NO_SETUP"
+print("Invalidated order block rejection passed!")
+
+
+# Test fully mitigated order block rejection
+mitigated_ob_smc = {
+    **bullish_smc,
+    "order_blocks": [
+        {
+            "direction": "BULLISH",
+            "invalidated": False,
+            "fully_mitigated": True,
+            "bos_index": 97,
+        }
+    ],
+}
+
+mitigated_ob_result = identify_m15_setup("BULLISH", mitigated_ob_smc)
+
+assert mitigated_ob_result["setup"] == "NO_SETUP"
+print("Fully mitigated order block rejection passed!")
+
+
+# Test filled FVG rejection
+filled_fvg_smc = {
+    **bearish_smc,
+    "fair_value_gaps": [
+        {
+            "direction": "BEARISH",
+            "formation_index": 97,
+            "filled": True,
+        }
+    ],
+}
+
+filled_fvg_result = identify_m15_setup("BEARISH", filled_fvg_smc)
+
+assert filled_fvg_result["setup"] == "NO_SETUP"
+print("Filled FVG rejection passed!")
+
+
+# Test valid inducement confirmation
+inducement_smc = {
+    **bullish_smc,
+    "liquidity": {
+        "sweeps": [],
+        "inducements": [
+            {
+                "direction": "BULLISH",
+                "sweep_index": 95,
+                "break_index": 98,
+            }
+        ],
+    },
+}
+
+inducement_result = identify_m15_setup("BULLISH", inducement_smc)
+
+assert inducement_result["setup"] == "POTENTIAL_BUY"
+assert inducement_result["smc_confirmation"]["recent_inducement"] is True
+print("Valid inducement confirmation passed!")
+
+print("\nAll additional M15 SMC tests passed!")

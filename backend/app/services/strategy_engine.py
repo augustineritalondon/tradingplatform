@@ -85,6 +85,81 @@ def determine_market_bias(
         },
     }
 
+
+def _has_recent_m15_confirmation(
+    smc_analysis: dict[str, Any],
+    direction: str,
+    max_age: int = 20,
+) -> dict[str, Any]:
+    """
+    Require a recent directional liquidity event and
+    at least one valid directional order block or FVG.
+    """
+
+    current_index = smc_analysis.get("candles_analyzed", 0) - 1
+
+    if current_index < 0:
+        return {
+            "confirmed": False,
+            "message": "Missing candle index information",
+        }
+
+    def is_recent(index: Any) -> bool:
+        if not isinstance(index, int):
+            return False
+
+        age = current_index - index
+        return 0 <= age <= max_age
+
+    liquidity = smc_analysis.get("liquidity", {})
+
+    recent_sweep = any(
+        event.get("direction") == direction
+        and is_recent(event.get("sweep_index"))
+        for event in liquidity.get("sweeps", [])
+    )
+
+    recent_inducement = any(
+        event.get("direction") == direction
+        and is_recent(event.get("break_index"))
+        and is_recent(event.get("sweep_index"))
+        for event in liquidity.get("inducements", [])
+    )
+
+    liquidity_confirmed = recent_sweep or recent_inducement
+
+    valid_order_block = any(
+        block.get("direction") == direction
+        and block.get("invalidated") is False
+        and block.get("fully_mitigated") is False
+        and is_recent(block.get("bos_index"))
+        for block in smc_analysis.get("order_blocks", [])
+    )
+
+    valid_fvg = any(
+        fvg.get("direction") == direction
+        and fvg.get("filled") is False
+        and is_recent(fvg.get("formation_index"))
+        for fvg in smc_analysis.get("fair_value_gaps", [])
+    )
+
+    zone_confirmed = valid_order_block or valid_fvg
+
+    return {
+        "confirmed": liquidity_confirmed and zone_confirmed,
+        "liquidity_confirmed": liquidity_confirmed,
+        "recent_sweep": recent_sweep,
+        "recent_inducement": recent_inducement,
+        "valid_order_block": valid_order_block,
+        "valid_fvg": valid_fvg,
+        "message": (
+            "M15 SMC confirmations satisfied"
+            if liquidity_confirmed and zone_confirmed
+            else "Required M15 SMC confirmations not satisfied"
+        ),
+    }
+
+
 def identify_m15_setup(
     market_bias: str,
     smc_analysis: dict[str, Any],
@@ -106,41 +181,64 @@ def identify_m15_setup(
     ).get("current_zone", "UNKNOWN")
 
     if market_bias == "BULLISH":
-        if (
-            market_structure == "BULLISH"
-            and current_zone == "DISCOUNT"
-        ):
-            return {
-                "success": True,
-                "setup": "POTENTIAL_BUY",
-                "market_bias": market_bias,
-                "market_structure": market_structure,
-                "price_zone": current_zone,
-                "message": "Bullish M15 setup conditions identified",
-            }
+        direction = "BULLISH"
+        expected_structure = "BULLISH"
+        expected_zone = "DISCOUNT"
+        setup_name = "POTENTIAL_BUY"
 
     elif market_bias == "BEARISH":
-        if (
-            market_structure == "BEARISH"
-            and current_zone == "PREMIUM"
-        ):
-            return {
-                "success": True,
-                "setup": "POTENTIAL_SELL",
-                "market_bias": market_bias,
-                "market_structure": market_structure,
-                "price_zone": current_zone,
-                "message": "Bearish M15 setup conditions identified",
-            }
+        direction = "BEARISH"
+        expected_structure = "BEARISH"
+        expected_zone = "PREMIUM"
+        setup_name = "POTENTIAL_SELL"
+
+    else:
+        return {
+            "success": True,
+            "setup": "NO_SETUP",
+            "market_bias": market_bias,
+            "message": "Higher-timeframe market bias is neutral",
+        }
+
+    if (
+        market_structure != expected_structure
+        or current_zone != expected_zone
+    ):
+        return {
+            "success": True,
+            "setup": "NO_SETUP",
+            "market_bias": market_bias,
+            "market_structure": market_structure,
+            "price_zone": current_zone,
+            "message": "M15 structure or price zone does not align",
+        }
+
+    confirmation = _has_recent_m15_confirmation(
+        smc_analysis=smc_analysis,
+        direction=direction,
+    )
+
+    if not confirmation["confirmed"]:
+        return {
+            "success": True,
+            "setup": "NO_SETUP",
+            "market_bias": market_bias,
+            "market_structure": market_structure,
+            "price_zone": current_zone,
+            "smc_confirmation": confirmation,
+            "message": confirmation["message"],
+        }
 
     return {
         "success": True,
-        "setup": "NO_SETUP",
+        "setup": setup_name,
         "market_bias": market_bias,
         "market_structure": market_structure,
         "price_zone": current_zone,
-        "message": "M15 setup conditions not satisfied",
+        "smc_confirmation": confirmation,
+        "message": "M15 structure, liquidity and zone confirmations satisfied",
     }
+
 
 def confirm_m5_setup(
     setup: str,
