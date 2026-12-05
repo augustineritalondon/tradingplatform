@@ -240,6 +240,7 @@ def identify_m15_setup(
     }
 
 
+
 def confirm_m5_setup(
     setup: str,
     m5_smc: dict[str, Any],
@@ -275,19 +276,95 @@ def confirm_m5_setup(
             "message": "Missing M5 indicator values",
         }
 
-    if setup == "POTENTIAL_BUY":
-        confirmed = (
-            market_structure == "BULLISH"
-            and ema20 > ema50
-            and rsi > 50
-        )
+    direction = (
+        "BULLISH"
+        if setup == "POTENTIAL_BUY"
+        else "BEARISH"
+    )
 
+    expected_structure = direction
+
+    if market_structure != expected_structure:
+        return {
+            "success": True,
+            "confirmed": False,
+            "setup": setup,
+            "market_structure": market_structure,
+            "message": "M5 market structure does not align",
+        }
+
+    if direction == "BULLISH":
+        indicators_confirmed = ema20 > ema50 and rsi > 50
     else:
-        confirmed = (
-            market_structure == "BEARISH"
-            and ema20 < ema50
-            and rsi < 50
-        )
+        indicators_confirmed = ema20 < ema50 and rsi < 50
+
+    if not indicators_confirmed:
+        return {
+            "success": True,
+            "confirmed": False,
+            "setup": setup,
+            "market_structure": market_structure,
+            "message": "M5 indicator confirmation failed",
+        }
+
+    current_index = m5_smc.get("candles_analyzed", 0) - 1
+
+    if current_index < 0:
+        return {
+            "success": True,
+            "confirmed": False,
+            "setup": setup,
+            "message": "Missing M5 candle index information",
+        }
+
+    max_age = 12
+
+    def is_recent(index: Any) -> bool:
+        if not isinstance(index, int):
+            return False
+
+        age = current_index - index
+        return 0 <= age <= max_age
+
+    structure_events = m5_smc.get(
+        "market_structure", {}
+    ).get("events", [])
+
+    recent_structure_confirmation = any(
+        event.get("direction") == direction
+        and event.get("type") in ["BOS", "CHoCH"]
+        and is_recent(event.get("break_index"))
+        for event in structure_events
+    )
+
+    valid_order_block = any(
+        block.get("direction") == direction
+        and block.get("invalidated") is False
+        and block.get("fully_mitigated") is False
+        and is_recent(block.get("bos_index"))
+        for block in m5_smc.get("order_blocks", [])
+    )
+
+    valid_fvg = any(
+        fvg.get("direction") == direction
+        and fvg.get("filled") is False
+        and is_recent(fvg.get("formation_index"))
+        for fvg in m5_smc.get("fair_value_gaps", [])
+    )
+
+    zone_confirmed = valid_order_block or valid_fvg
+
+    confirmed = (
+        recent_structure_confirmation
+        and zone_confirmed
+    )
+
+    smc_confirmation = {
+        "recent_structure_confirmation": recent_structure_confirmation,
+        "valid_order_block": valid_order_block,
+        "valid_fvg": valid_fvg,
+        "confirmed": confirmed,
+    }
 
     return {
         "success": True,
@@ -299,12 +376,14 @@ def confirm_m5_setup(
             "ema50": ema50,
             "rsi": rsi,
         },
+        "smc_confirmation": smc_confirmation,
         "message": (
-            "M5 confirmation successful"
+            "M5 indicator and SMC confirmation successful"
             if confirmed
-            else "M5 confirmation conditions not satisfied"
+            else "M5 SMC confirmation conditions not satisfied"
         ),
     }
+
 
 def identify_m1_entry(
     m5_confirmation: dict[str, Any],

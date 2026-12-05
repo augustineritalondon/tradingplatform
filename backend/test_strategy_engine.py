@@ -263,9 +263,26 @@ from app.services.strategy_engine import confirm_m5_setup
 # Test BUY confirmation
 buy_m5_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
-        "current_structure": "BULLISH"
+        "current_structure": "BULLISH",
+        "events": [
+            {
+                "type": "BOS",
+                "direction": "BULLISH",
+                "break_index": 97,
+            }
+        ],
     },
+    "order_blocks": [
+        {
+            "direction": "BULLISH",
+            "invalidated": False,
+            "fully_mitigated": False,
+            "bos_index": 97,
+        }
+    ],
+    "fair_value_gaps": [],
 }
 
 buy_m5_indicators = {
@@ -290,9 +307,25 @@ assert buy_confirmation["confirmed"] is True
 # Test SELL confirmation
 sell_m5_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
-        "current_structure": "BEARISH"
+        "current_structure": "BEARISH",
+        "events": [
+            {
+                "type": "CHoCH",
+                "direction": "BEARISH",
+                "break_index": 97,
+            }
+        ],
     },
+    "order_blocks": [],
+    "fair_value_gaps": [
+        {
+            "direction": "BEARISH",
+            "formation_index": 97,
+            "filled": False,
+        }
+    ],
 }
 
 sell_m5_indicators = {
@@ -437,12 +470,7 @@ strategy_smc = {
 
     "M15": bullish_smc,
 
-    "M5": {
-        "success": True,
-        "market_structure": {
-            "current_structure": "BULLISH"
-        },
-    },
+    "M5": buy_m5_smc,
 
     "M1": {
         "success": True,
