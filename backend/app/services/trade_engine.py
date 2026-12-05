@@ -15,7 +15,6 @@ def validate_trade_inputs(
         "account_data": ["balance"],
         "market_data": [
             "entry_price",
-            "stop_loss",
             "tick_size",
             "tick_value",
             "min_volume",
@@ -73,53 +72,13 @@ def validate_trade_inputs(
             "message": "Account balance must be greater than zero",
         }
 
-    # 3. Validate entry price and stop loss
+    # 3. Validate entry price
     entry_price = market_data["entry_price"]
 
     if entry_price <= 0:
         return {
             "valid": False,
             "message": "Entry price must be greater than zero",
-    }
-
-    # Validate stop loss only when it has been generated
-    if "stop_loss" in market_data:
-        stop_loss = market_data["stop_loss"]
-
-        if stop_loss <= 0:
-            return {
-            "valid": False,
-            "message": "Stop loss must be greater than zero",
-        }
-
-    if stop_loss == entry_price:
-        return {
-            "valid": False,
-            "message": "Stop loss cannot equal entry price",
-        }
-
-    if direction == "BUY" and stop_loss >= entry_price:
-        return {
-            "valid": False,
-            "message": "BUY stop loss must be below entry price",
-        }
-
-    if direction == "SELL" and stop_loss <= entry_price:
-        return {
-            "valid": False,
-            "message": "SELL stop loss must be above entry price",
-        }
-
-    if entry_price <= 0 or stop_loss <= 0:
-        return {
-            "valid": False,
-            "message": "Entry price and stop loss must be greater than zero",
-        }
-
-    if stop_loss == entry_price:
-        return {
-            "valid": False,
-            "message": "Stop loss cannot equal entry price",
         }
 
     # 4. Validate trade direction
@@ -129,17 +88,34 @@ def validate_trade_inputs(
             "message": "Invalid trade direction",
         }
 
-    if direction == "BUY" and stop_loss >= entry_price:
-        return {
-            "valid": False,
-            "message": "BUY stop loss must be below entry price",
-        }
+    # Validate stop loss only when one has been supplied
+    if "stop_loss" in market_data:
+        stop_loss = market_data["stop_loss"]
 
-    if direction == "SELL" and stop_loss <= entry_price:
-        return {
-            "valid": False,
-            "message": "SELL stop loss must be above entry price",
-        }
+        if stop_loss <= 0:
+            return {
+                "valid": False,
+                "message": "Stop loss must be greater than zero",
+            }
+
+        if stop_loss == entry_price:
+            return {
+                "valid": False,
+                "message": "Stop loss cannot equal entry price",
+            }
+
+        if direction == "BUY" and stop_loss >= entry_price:
+            return {
+                "valid": False,
+                "message": "BUY stop loss must be below entry price",
+            }
+
+        if direction == "SELL" and stop_loss <= entry_price:
+            return {
+                "valid": False,
+                "message": "SELL stop loss must be above entry price",
+            }
+
 
     # 5. Validate trading specifications
     positive_fields = [

@@ -4,6 +4,7 @@ from app.services.smc_engine import analyze_smc
 from app.services.multi_timeframe_engine import calculate_multi_timeframe_snapshot
 from app.services.indicator_engine import calculate_indicator_snapshot
 from app.services.market_data import process_candles
+from app.services.strategy_engine import analyze_strategy
 from fastapi import FastAPI
 from pydantic import BaseModel
 from datetime import datetime
@@ -346,7 +347,9 @@ class AccountSnapshot(BaseModel):
     open_positions: list[dict]
     timestamp: datetime
 
-
+class TradingStateInput(BaseModel):
+    daily_loss_percentage: float
+    trades_today: int
 
 # ==============================
 # MT5 ACCOUNT SNAPSHOT ENDPOINTS
@@ -383,4 +386,207 @@ async def get_account_snapshot(symbol: str):
     return {
         "success": True,
         "data": snapshot,
+    }
+
+
+def get_data_age_seconds(timestamp):
+    if isinstance(timestamp, str):
+        timestamp = datetime.fromisoformat(
+            timestamp.replace("Z", "+00:00")
+        )
+
+    now = (
+        datetime.now(timestamp.tzinfo)
+        if timestamp.tzinfo
+        else datetime.utcnow()
+    )
+
+    return (now - timestamp).total_seconds()
+
+
+@app.post("/trade/analyze/{symbol}")
+async def analyze_live_market(
+    symbol: str,
+    trading_state: TradingStateInput,
+):
+    # 1. Retrieve MT5 tick
+    tick = latest_ticks.get(symbol)
+
+    if tick is None:
+        return {
+            "success": False,
+            "stage": "MARKET_DATA",
+            "message": "No market tick available",
+        }
+
+    # 2. Retrieve account snapshot
+    snapshot = account_snapshots.get(symbol)
+
+    if snapshot is None:
+        return {
+            "success": False,
+            "stage": "ACCOUNT",
+            "message": "No account snapshot available",
+        }
+
+    # 3. Enforce demo-only operation
+    if snapshot["account_mode"] != 0:
+        return {
+            "success": False,
+            "stage": "SAFETY",
+            "message": "Trade analysis is restricted to demo accounts",
+        }
+
+    if not snapshot["trade_allowed"]:
+        return {
+            "success": False,
+            "stage": "SAFETY",
+            "message": "Trading is not allowed on this account",
+        }
+
+    # 4. Validate market and account data freshness
+    tick_age = get_data_age_seconds(tick.timestamp)
+    account_age = get_data_age_seconds(snapshot["timestamp"])
+
+    if tick_age < -5 or tick_age > 15:
+        return {
+            "success": False,
+            "stage": "MARKET_DATA",
+            "message": "Market tick is stale or has an invalid timestamp",
+            "tick_age_seconds": tick_age,
+        }
+
+    if account_age < -5 or account_age > 15:
+        return {
+            "success": False,
+            "stage": "ACCOUNT",
+            "message": "Account snapshot is stale or has an invalid timestamp",
+            "account_age_seconds": account_age,
+        }
+
+    if tick.bid <= 0 or tick.ask <= 0 or tick.ask < tick.bid:
+        return {
+            "success": False,
+            "stage": "MARKET_DATA",
+            "message": "Invalid bid or ask prices",
+        }
+
+    # 5. Retrieve all required timeframe candles
+    required_timeframes = ["M1", "M5", "M15", "H1", "H4"]
+
+    indicator_data = {}
+    smc_data = {}
+
+    for timeframe in required_timeframes:
+        key = f"{symbol}:{timeframe}"
+        candle_data = market_candles.get(key)
+
+        if candle_data is None:
+            return {
+                "success": False,
+                "stage": "MARKET_DATA",
+                "message": f"Missing {timeframe} candle data",
+            }
+
+        candles = candle_data["candles"]
+
+        if len(candles) < 50:
+            return {
+                "success": False,
+                "stage": "MARKET_DATA",
+                "message": f"Insufficient {timeframe} candles",
+                "candles_available": len(candles),
+                "candles_required": 50,
+            }
+
+        # Calculate indicators
+        indicators = calculate_indicator_snapshot(candles)
+
+        indicator_data[timeframe] = {
+            "ema20": indicators["ema"]["ema_20"],
+            "ema50": indicators["ema"]["ema_50"],
+            "rsi": indicators["rsi"],
+            "atr": indicators["atr"],
+        }
+
+        # Calculate SMC analysis
+        smc_data[timeframe] = analyze_smc(candles)
+
+    # 6. Determine trading direction
+    strategy_result = analyze_strategy(
+        symbol=symbol,
+        indicator_data=indicator_data,
+        smc_data=smc_data,
+    )
+
+    if not strategy_result["success"]:
+        return {
+            "success": False,
+            "stage": "STRATEGY",
+            "message": strategy_result["message"],
+        }
+
+    direction = strategy_result["trade_signal"]
+
+    if direction not in ["BUY", "SELL"]:
+        return {
+            "success": True,
+            "status": "NO_TRADE",
+            "symbol": symbol,
+            "strategy": strategy_result,
+            "message": "No valid trading opportunity identified",
+        }
+
+    # 7. Build market data using actual MT5 specifications
+    entry_price = tick.ask if direction == "BUY" else tick.bid
+
+    market_data = {
+        "entry_price": entry_price,
+        "tick_size": snapshot["tick_size"],
+        "tick_value": snapshot["tick_value"],
+        "min_volume": snapshot["min_volume"],
+        "max_volume": snapshot["max_volume"],
+        "volume_step": snapshot["volume_step"],
+    }
+
+    # 8. Build account data
+    account_data = {
+        "balance": snapshot["balance"],
+    }
+
+    # 9. Build trading state
+    open_positions = snapshot["open_positions"]
+
+    if not isinstance(open_positions, list):
+        return {
+            "success": False,
+            "stage": "ACCOUNT",
+            "message": "Invalid open positions data",
+        }
+
+    current_trading_state = {
+        "open_trades": len(open_positions),
+        "trades_today": trading_state.trades_today,
+        "daily_loss_percentage": trading_state.daily_loss_percentage,
+    }
+
+    # 10. Run complete strategy and risk assessment
+    result = analyze_trade_opportunity(
+        symbol=symbol,
+        indicator_data=indicator_data,
+        smc_data=smc_data,
+        account_data=account_data,
+        risk_config=DEFAULT_RISK_CONFIG,
+        market_data=market_data,
+        trading_state=current_trading_state,
+    )
+
+    return {
+        "success": result["success"],
+        "status": result["status"],
+        "symbol": symbol,
+        "account_mode": "DEMO",
+        "strategy": result.get("strategy"),
+        "risk_assessment": result.get("risk_assessment"),
+        "message": result["message"],
     }
