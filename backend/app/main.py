@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Optional
 
 from app.services.execution_engine import (
+    create_instruction_from_approved_trade,
     get_pending_instructions,
     update_execution_status,
     get_execution_history,
@@ -581,12 +582,22 @@ async def analyze_live_market(
         trading_state=current_trading_state,
     )
 
-    return {
-        "success": result["success"],
-        "status": result["status"],
-        "symbol": symbol,
-        "account_mode": "DEMO",
-        "strategy": result.get("strategy"),
-        "risk_assessment": result.get("risk_assessment"),
-        "message": result["message"],
-    }
+    response = {
+    "success": result["success"],
+    "status": result["status"],
+    "symbol": symbol,
+    "account_mode": "DEMO",
+    "strategy": result.get("strategy"),
+    "risk_assessment": result.get("risk_assessment"),
+    "message": result["message"],
+}
+
+    # Create an execution instruction only for approved trades
+    if result["status"] == "APPROVED":
+        instruction_result = create_instruction_from_approved_trade(
+            result
+        )
+
+        response["execution_instruction"] = instruction_result
+
+    return response
