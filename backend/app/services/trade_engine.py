@@ -75,7 +75,40 @@ def validate_trade_inputs(
 
     # 3. Validate entry price and stop loss
     entry_price = market_data["entry_price"]
-    stop_loss = market_data["stop_loss"]
+
+    if entry_price <= 0:
+        return {
+            "valid": False,
+            "message": "Entry price must be greater than zero",
+    }
+
+    # Validate stop loss only when it has been generated
+    if "stop_loss" in market_data:
+        stop_loss = market_data["stop_loss"]
+
+        if stop_loss <= 0:
+            return {
+            "valid": False,
+            "message": "Stop loss must be greater than zero",
+        }
+
+    if stop_loss == entry_price:
+        return {
+            "valid": False,
+            "message": "Stop loss cannot equal entry price",
+        }
+
+    if direction == "BUY" and stop_loss >= entry_price:
+        return {
+            "valid": False,
+            "message": "BUY stop loss must be below entry price",
+        }
+
+    if direction == "SELL" and stop_loss <= entry_price:
+        return {
+            "valid": False,
+            "message": "SELL stop loss must be above entry price",
+        }
 
     if entry_price <= 0 or stop_loss <= 0:
         return {
@@ -206,6 +239,45 @@ def analyze_trade_opportunity(
             "message": "No valid trading opportunity identified",
             "strategy": strategy_result,
         }
+
+    # Validate inputs before generating stop loss
+    preliminary_market_data = dict(market_data)
+
+    preliminary_validation = validate_trade_inputs(
+        account_data,
+        preliminary_market_data,
+        trading_state,
+        direction=trade_signal,
+    )
+
+    if not preliminary_validation["valid"]:
+        return {
+            "success": False,
+            "status": "REJECTED",
+            "stage": "INPUT_VALIDATION",
+            "message": preliminary_validation["message"],
+        }
+
+    # 2. Generate swing-based stop loss using M5 market structure
+    market_data = dict(market_data)
+
+    stop_loss_result = generate_swing_stop_loss(
+        smc_analysis=smc_data.get("M5", {}),
+        direction=trade_signal,
+        entry_price=market_data.get("entry_price"),
+        atr=indicator_data.get("M5", {}).get("atr"),
+        tick_size=market_data.get("tick_size"),
+    )
+
+    if not stop_loss_result["success"]:
+        return {
+            "success": False,
+            "status": "REJECTED",
+            "stage": "STOP_LOSS",
+            "message": stop_loss_result["message"],
+    }
+
+    market_data["stop_loss"] = stop_loss_result["stop_loss"]
 
     validation_result = validate_trade_inputs(
         account_data,

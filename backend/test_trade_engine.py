@@ -8,7 +8,7 @@ indicator_data = {
     "H4": {"ema20": 3100, "ema50": 3050, "rsi": 65},
     "H1": {"ema20": 3080, "ema50": 3060, "rsi": 60},
     "M15": {"ema20": 3070, "ema50": 3050, "rsi": 58},
-    "M5": {"ema20": 3100, "ema50": 3050, "rsi": 65},
+    "M5": {"ema20": 3100, "ema50": 3050, "rsi": 65, "atr": 3.0},
     "M1": {"ema20": 3100, "ema50": 3050, "rsi": 65},
 }
 
@@ -23,8 +23,15 @@ smc_data = {
         "premium_discount": {"current_zone": "DISCOUNT"},
     },
     "M5": {
-        "success": True,
-        "market_structure": {"current_structure": "BULLISH"},
+    "success": True,
+    "market_structure": {"current_structure": "BULLISH"},
+    "swings": [
+        {
+            "swing_low": 2992,
+            "swing_high": 3010,
+            "index": 25,
+        }
+    ],
     },
     "M1": {
         "success": True,
