@@ -96,7 +96,7 @@ def create_trade_instruction(
                     "existing_instruction_id": existing["instruction_id"],
                 }
 
-    pending_orders[instruction_id] = instruction
+        pending_orders[instruction_id] = instruction
 
     return {
         "success": True,
