@@ -264,7 +264,7 @@ void SendCandles(
    int copied = CopyRates(
       _Symbol,
       timeframe,
-      0,
+      1,
       CandleCount,
       rates
    );
@@ -358,7 +358,46 @@ void SendCandles(
    );
 }
 
-// Initialize bridge
+
+void PollPendingInstructions()
+{
+   if(AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+   {
+      Print("Polling blocked: Demo account required.");
+      return;
+   }
+
+   string symbol = _Symbol;
+   StringReplace(symbol, " ", "%20");
+
+   string url = BackendURL + "/execution/pending/" + symbol;
+
+   char request_data[];
+   char response[];
+   string response_headers;
+
+   int status = WebRequest(
+      "GET",
+      url,
+      "",
+      5000,
+      request_data,
+      response,
+      response_headers
+   );
+
+   if(status == -1)
+   {
+      Print("Polling failed. Error: ", GetLastError());
+      return;
+   }
+
+   string response_text = CharArrayToString(response);
+
+   Print("Pending instructions HTTP status: ", status);
+   Print("Pending instructions response: ", response_text);
+}
+
 
 // Initialize bridge
 int OnInit()
@@ -372,13 +411,13 @@ int OnInit()
    Print("Account mode value: ", (int)accountMode);
    Print("Account server: ", AccountInfoString(ACCOUNT_SERVER));
    Print("Account company: ", AccountInfoString(ACCOUNT_COMPANY));
-   
+
    if(accountMode != ACCOUNT_TRADE_MODE_DEMO)
    {
       Print("SAFETY BLOCK: This EA only supports demo accounts.");
       return INIT_FAILED;
    }
-   
+
    Print("Demo account verified. Trade execution safety check passed.");
 
    if(accountMode != ACCOUNT_TRADE_MODE_DEMO)
@@ -419,6 +458,7 @@ void OnTimer()
    // Continue collecting live market ticks
    SendMarketTick();
    SendAccountSnapshot();
+   PollPendingInstructions();
 
    // Check all five timeframes for new candles
    for(int i = 0; i < 5; i++)

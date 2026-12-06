@@ -239,6 +239,23 @@ def identify_m15_setup(
         "message": "M15 structure, liquidity and zone confirmations satisfied",
     }
 
+def _candle_interacts_with_zone(candle, zone):
+    if not candle or not zone:
+        return False
+
+    try:
+        candle_high = float(candle["high"])
+        candle_low = float(candle["low"])
+        zone_high = float(zone["zone_high"])
+        zone_low = float(zone["zone_low"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    if candle_high < candle_low or zone_high < zone_low:
+        return False
+
+    return candle_low <= zone_high and candle_high >= zone_low
+
 
 
 def confirm_m5_setup(
@@ -337,11 +354,14 @@ def confirm_m5_setup(
         for event in structure_events
     )
 
+    latest_candle = m5_smc.get("latest_candle")
+
     valid_order_block = any(
         block.get("direction") == direction
         and block.get("invalidated") is False
         and block.get("fully_mitigated") is False
         and is_recent(block.get("bos_index"))
+        and _candle_interacts_with_zone(latest_candle, block)
         for block in m5_smc.get("order_blocks", [])
     )
 
@@ -349,6 +369,7 @@ def confirm_m5_setup(
         fvg.get("direction") == direction
         and fvg.get("filled") is False
         and is_recent(fvg.get("formation_index"))
+        and _candle_interacts_with_zone(latest_candle, fvg)
         for fvg in m5_smc.get("fair_value_gaps", [])
     )
 
@@ -383,6 +404,7 @@ def confirm_m5_setup(
             else "M5 SMC confirmation conditions not satisfied"
         ),
     }
+
 
 
 def identify_m1_entry(
@@ -430,22 +452,22 @@ def identify_m1_entry(
         }
 
     if setup == "POTENTIAL_BUY":
-        entry_ready = (
+        direction = "BUY"
+        smc_direction = "BULLISH"
+        entry_conditions_met = (
             market_structure == "BULLISH"
             and ema20 > ema50
             and rsi > 50
         )
 
-        direction = "BUY"
-
     elif setup == "POTENTIAL_SELL":
-        entry_ready = (
+        direction = "SELL"
+        smc_direction = "BEARISH"
+        entry_conditions_met = (
             market_structure == "BEARISH"
             and ema20 < ema50
             and rsi < 50
         )
-
-        direction = "SELL"
 
     else:
         return {
@@ -453,6 +475,40 @@ def identify_m1_entry(
             "entry_ready": False,
             "message": "Unknown trading setup",
         }
+
+    current_index = m1_smc.get("candles_analyzed", 0) - 1
+
+    if current_index < 0:
+        return {
+            "success": True,
+            "entry_ready": False,
+            "message": "Missing M1 candle index information",
+        }
+
+    max_age = 5
+
+    def is_recent(index: Any) -> bool:
+        if not isinstance(index, int):
+            return False
+
+        age = current_index - index
+        return 0 <= age <= max_age
+
+    structure_events = m1_smc.get(
+        "market_structure", {}
+    ).get("events", [])
+
+    recent_structure_confirmation = any(
+        event.get("direction") == smc_direction
+        and event.get("type") in ["BOS", "CHoCH"]
+        and is_recent(event.get("break_index"))
+        for event in structure_events
+    )
+
+    entry_ready = (
+        entry_conditions_met
+        and recent_structure_confirmation
+    )
 
     return {
         "success": True,
@@ -464,12 +520,16 @@ def identify_m1_entry(
             "ema50": ema50,
             "rsi": rsi,
         },
+        "smc_confirmation": {
+            "recent_structure_confirmation": recent_structure_confirmation,
+        },
         "message": (
             "M1 entry conditions satisfied"
             if entry_ready
             else "M1 entry conditions not satisfied"
         ),
     }
+
 
 
 def analyze_strategy(

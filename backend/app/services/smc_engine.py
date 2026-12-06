@@ -102,6 +102,14 @@ def analyze_smc(
         "success": True,
         "candles_analyzed": len(candles),
 
+        "latest_candle": {
+        "timestamp": candles[-1]["timestamp"],
+        "open": float(candles[-1]["open"]),
+        "high": float(candles[-1]["high"]),
+        "low": float(candles[-1]["low"]),
+        "close": float(candles[-1]["close"]),
+    },
+
         "market_structure": {
             "current_structure": market_structure[
                 "current_structure"

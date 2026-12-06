@@ -264,6 +264,13 @@ from app.services.strategy_engine import confirm_m5_setup
 buy_m5_smc = {
     "success": True,
     "candles_analyzed": 100,
+    "latest_candle": {
+        "timestamp": "2026-12-06T13:00:00",
+        "open": 100,
+        "high": 106,
+        "low": 99,
+        "close": 104,
+    },
     "market_structure": {
         "current_structure": "BULLISH",
         "events": [
@@ -280,6 +287,8 @@ buy_m5_smc = {
             "invalidated": False,
             "fully_mitigated": False,
             "bos_index": 97,
+            "zone_high": 105,
+            "zone_low": 100,
         }
     ],
     "fair_value_gaps": [],
@@ -308,6 +317,13 @@ assert buy_confirmation["confirmed"] is True
 sell_m5_smc = {
     "success": True,
     "candles_analyzed": 100,
+    "latest_candle": {
+        "timestamp": "2026-12-06T13:00:00",
+        "open": 104,
+        "high": 105,
+        "low": 99,
+        "close": 100,
+    },
     "market_structure": {
         "current_structure": "BEARISH",
         "events": [
@@ -324,6 +340,8 @@ sell_m5_smc = {
             "direction": "BEARISH",
             "formation_index": 97,
             "filled": False,
+            "zone_high": 103,
+            "zone_low": 100,
         }
     ],
 }
@@ -346,6 +364,27 @@ print(sell_confirmation)
 
 assert sell_confirmation["confirmed"] is True
 
+# Test rejection when latest candle does not interact with the order block
+
+no_interaction_m5_smc = {
+    **buy_m5_smc,
+    "latest_candle": {
+        "timestamp": "2026-12-06T13:05:00",
+        "open": 110,
+        "high": 115,
+        "low": 109,
+        "close": 112,
+    },
+}
+
+no_interaction_result = confirm_m5_setup(
+    setup="POTENTIAL_BUY",
+    m5_smc=no_interaction_m5_smc,
+    m5_indicators=buy_m5_indicators,
+)
+
+assert no_interaction_result["confirmed"] is False
+print("M5 zone non-interaction rejection passed!")
 
 # Test rejected confirmation
 rejected_confirmation = confirm_m5_setup(
@@ -363,14 +402,106 @@ assert rejected_confirmation["confirmed"] is False
 
 print("\nAll M5 confirmation tests passed!")
 
+# Test stale M5 structure rejection
+stale_m5_smc = {
+    **buy_m5_smc,
+    "market_structure": {
+        "current_structure": "BULLISH",
+        "events": [
+            {
+                "type": "BOS",
+                "direction": "BULLISH",
+                "break_index": 70,
+            }
+        ],
+    },
+}
+
+stale_m5_result = confirm_m5_setup(
+    setup="POTENTIAL_BUY",
+    m5_smc=stale_m5_smc,
+    m5_indicators=buy_m5_indicators,
+)
+
+assert stale_m5_result["confirmed"] is False
+print("Stale M5 structure rejection passed!")
+
+# Test invalidated M5 order block rejection
+invalidated_m5_smc = {
+    **buy_m5_smc,
+    "order_blocks": [
+        {
+            **buy_m5_smc["order_blocks"][0],
+            "invalidated": True,
+        }
+    ],
+}
+
+invalidated_m5_result = confirm_m5_setup(
+    setup="POTENTIAL_BUY",
+    m5_smc=invalidated_m5_smc,
+    m5_indicators=buy_m5_indicators,
+)
+
+assert invalidated_m5_result["confirmed"] is False
+print("Invalidated M5 order block rejection passed!")
+
+# Test fully mitigated M5 order block rejection
+fully_mitigated_m5_smc = {
+    **buy_m5_smc,
+    "order_blocks": [
+        {
+            **buy_m5_smc["order_blocks"][0],
+            "fully_mitigated": True,
+        }
+    ],
+}
+
+fully_mitigated_m5_result = confirm_m5_setup(
+    setup="POTENTIAL_BUY",
+    m5_smc=fully_mitigated_m5_smc,
+    m5_indicators=buy_m5_indicators,
+)
+
+assert fully_mitigated_m5_result["confirmed"] is False
+print("Fully mitigated M5 order block rejection passed!")
+
+# Test filled M5 fair value gap rejection
+filled_m5_smc = {
+    **sell_m5_smc,
+    "fair_value_gaps": [
+        {
+            **sell_m5_smc["fair_value_gaps"][0],
+            "filled": True,
+        }
+    ],
+}
+
+filled_m5_result = confirm_m5_setup(
+    setup="POTENTIAL_SELL",
+    m5_smc=filled_m5_smc,
+    m5_indicators=sell_m5_indicators,
+)
+
+assert filled_m5_result["confirmed"] is False
+print("Filled M5 fair value gap rejection passed!")
+
 from app.services.strategy_engine import identify_m1_entry
 
 
 # Test BUY entry
 buy_m1_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
-        "current_structure": "BULLISH"
+        "current_structure": "BULLISH",
+        "events": [
+            {
+                "type": "BOS",
+                "direction": "BULLISH",
+                "break_index": 97,
+            }
+        ],
     },
 }
 
@@ -403,8 +534,16 @@ assert buy_entry["direction"] == "BUY"
 # Test SELL entry
 sell_m1_smc = {
     "success": True,
+    "candles_analyzed": 100,
     "market_structure": {
-        "current_structure": "BEARISH"
+        "current_structure": "BEARISH",
+        "events": [
+            {
+                "type": "CHoCH",
+                "direction": "BEARISH",
+                "break_index": 97,
+            }
+        ],
     },
 }
 
@@ -451,6 +590,58 @@ assert rejected_entry["direction"] is None
 
 print("\nAll M1 entry tests passed!")
 
+# Test stale M1 structure rejection
+stale_m1_smc = {
+    **buy_m1_smc,
+    "market_structure": {
+        "current_structure": "BULLISH",
+        "events": [
+            {
+                "type": "BOS",
+                "direction": "BULLISH",
+                "break_index": 90,
+            }
+        ],
+    },
+}
+
+stale_m1_result = identify_m1_entry(
+    m5_confirmation=buy_m5_confirmation,
+    m1_smc=stale_m1_smc,
+    m1_indicators=buy_m1_indicators,
+)
+
+assert stale_m1_result["entry_ready"] is False
+assert stale_m1_result["direction"] is None
+
+print("Stale M1 structure rejection passed!")
+
+# Test wrong-direction M1 structure rejection
+wrong_direction_m1_smc = {
+    **buy_m1_smc,
+    "market_structure": {
+        "current_structure": "BULLISH",
+        "events": [
+            {
+                "type": "CHoCH",
+                "direction": "BEARISH",
+                "break_index": 98,
+            }
+        ],
+    },
+}
+
+wrong_direction_m1_result = identify_m1_entry(
+    m5_confirmation=buy_m5_confirmation,
+    m1_smc=wrong_direction_m1_smc,
+    m1_indicators=buy_m1_indicators,
+)
+
+assert wrong_direction_m1_result["entry_ready"] is False
+assert wrong_direction_m1_result["direction"] is None
+
+print("Wrong-direction M1 structure rejection passed!")
+
 from app.services.strategy_engine import analyze_strategy
 
 
@@ -472,12 +663,7 @@ strategy_smc = {
 
     "M5": buy_m5_smc,
 
-    "M1": {
-        "success": True,
-        "market_structure": {
-            "current_structure": "BULLISH"
-        },
-    },
+    "M1": buy_m1_smc,
 }
 
 
