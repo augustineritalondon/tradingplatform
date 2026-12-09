@@ -264,7 +264,7 @@ void SendCandles(
    int copied = CopyRates(
       _Symbol,
       timeframe,
-      1,
+      0,
       CandleCount,
       rates
    );
@@ -453,32 +453,31 @@ int OnInit()
 
 
 // Run every five seconds
+// Run every five seconds
 void OnTimer()
 {
    // Continue collecting live market ticks
    SendMarketTick();
+
+   // Continue sending account information
    SendAccountSnapshot();
+
+   // Check for pending trade instructions
    PollPendingInstructions();
 
-   // Check all five timeframes for new candles
+   // Refresh candle data for all five timeframes
    for(int i = 0; i < 5; i++)
    {
-      datetime currentBarTime = iTime(
+      SendCandles(
+         timeframes[i],
+         timeframeNames[i]
+      );
+
+      lastCandleTimes[i] = iTime(
          _Symbol,
          timeframes[i],
          0
       );
-
-      if(currentBarTime > 0 &&
-         currentBarTime != lastCandleTimes[i])
-      {
-         lastCandleTimes[i] = currentBarTime;
-
-         SendCandles(
-            timeframes[i],
-            timeframeNames[i]
-         );
-      }
    }
 }
 

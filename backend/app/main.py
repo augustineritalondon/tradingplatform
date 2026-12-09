@@ -6,6 +6,7 @@ from app.services.indicator_engine import calculate_indicator_snapshot
 from app.services.market_data import process_candles
 from app.services.strategy_engine import analyze_strategy
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from datetime import datetime
 from typing import Optional
@@ -21,6 +22,16 @@ app = FastAPI(
     title="Deriv Trading Platform",
     description="Automated trading platform for Deriv MT5 synthetic indices",
     version="0.3.0",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http" + chr(58) * 2 + "localhost:3000",
+        "http" + chr(58) * 2 + "127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=[chr(42)],
+    allow_headers=[chr(42)],
 )
 
 
