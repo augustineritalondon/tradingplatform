@@ -611,6 +611,7 @@ async def analyze_live_market(
         risk_config=DEFAULT_RISK_CONFIG,
         market_data=market_data,
         trading_state=current_trading_state,
+        strategy_result=strategy_result,
     )
 
     response = {

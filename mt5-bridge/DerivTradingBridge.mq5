@@ -1,6 +1,6 @@
 
 #property copyright "Deriv Trading Platform"
-#property version   "1.06"
+#property version   "1.09"
 #property description "Deriv MT5 Multi-Timeframe Market Data Bridge"
 
 #include <Trade/Trade.mqh>
@@ -114,6 +114,128 @@ void SendMarketTick()
    );
 }
 
+
+// Calculate account-wide daily trading metrics from MT5 history.
+datetime GetServerDayStart()
+{
+   MqlDateTime day;
+   TimeToStruct(TimeCurrent(), day);
+
+   day.hour = 0;
+   day.min = 0;
+   day.sec = 0;
+
+   return StructToTime(day);
+}
+
+bool PositionIdExists(ulong &positionIds[], ulong positionId)
+{
+   for(int i = 0; i < ArraySize(positionIds); i++)
+   {
+      if(positionIds[i] == positionId)
+         return true;
+   }
+
+   return false;
+}
+
+bool CalculateDailyAccountMetrics(
+   double &dayStartBalance,
+   double &dailyPnl,
+   int &tradesToday
+)
+{
+   datetime now = TimeCurrent();
+   datetime dayStart = GetServerDayStart();
+
+   if(!HistorySelect(dayStart, now))
+   {
+      Print("Unable to select today's MT5 account history: ", GetLastError());
+      return false;
+   }
+
+   double totalAccountCashFlow = 0.0;
+   dailyPnl = 0.0;
+   tradesToday = 0;
+
+   ulong openedPositionIds[];
+
+   int totalDeals = HistoryDealsTotal();
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong dealTicket = HistoryDealGetTicket(i);
+
+      if(dealTicket == 0)
+         continue;
+
+      double dealCashFlow =
+         HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
+         HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
+         HistoryDealGetDouble(dealTicket, DEAL_COMMISSION) +
+         HistoryDealGetDouble(dealTicket, DEAL_FEE);
+
+      // All account cash flows are used to reconstruct the
+      // balance at the beginning of the server day.
+      totalAccountCashFlow += dealCashFlow;
+
+      ulong positionId =
+         (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
+
+      if(positionId == 0)
+         continue;
+
+      // Include trading-related cash flows, excluding deposits
+      // and other account operations without a position ID.
+      dailyPnl += dealCashFlow;
+
+      long entryType =
+         HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+
+      if(entryType == DEAL_ENTRY_IN || entryType == DEAL_ENTRY_INOUT)
+      {
+         if(!PositionIdExists(openedPositionIds, positionId))
+         {
+            int newSize = ArraySize(openedPositionIds) + 1;
+            ArrayResize(openedPositionIds, newSize);
+            openedPositionIds[newSize - 1] = positionId;
+         }
+      }
+   }
+
+   tradesToday = ArraySize(openedPositionIds);
+
+   // Include floating profit/loss for positions opened today.
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      datetime positionOpenTime =
+         (datetime)PositionGetInteger(POSITION_TIME);
+
+      if(positionOpenTime >= dayStart)
+      {
+         dailyPnl +=
+            PositionGetDouble(POSITION_PROFIT) +
+            PositionGetDouble(POSITION_SWAP);
+      }
+   }
+
+   dayStartBalance =
+      AccountInfoDouble(ACCOUNT_BALANCE) - totalAccountCashFlow;
+
+   if(dayStartBalance <= 0)
+   {
+      Print("Invalid reconstructed day-start balance: ", dayStartBalance);
+      return false;
+   }
+
+   return true;
+}
+
 void SendAccountSnapshot()
 {
    MqlTick tick;
@@ -168,6 +290,20 @@ void SendAccountSnapshot()
 
    positionsJson += "]";
 
+   double dayStartBalance = 0.0;
+   double dailyPnl = 0.0;
+   int tradesToday = 0;
+
+   if(!CalculateDailyAccountMetrics(
+      dayStartBalance,
+      dailyPnl,
+      tradesToday
+   ))
+   {
+      Print("Account snapshot skipped because daily history metrics are unavailable.");
+      return;
+   }
+
    string payload = StringFormat(
       "{\"symbol\":\"%s\","
       "\"account_mode\":%d,"
@@ -186,6 +322,10 @@ void SendAccountSnapshot()
       "\"max_volume\":%.8f,"
       "\"volume_step\":%.8f,"
       "\"open_positions\":%s,"
+      "\"day_start_balance\":%.2f,"
+      "\"daily_pnl\":%.2f,"
+      "\"trades_today\":%d,"
+      "\"history_timestamp\":\"%s\","
       "\"timestamp\":\"%s\"}",
       _Symbol,
       accountMode,
@@ -204,6 +344,10 @@ void SendAccountSnapshot()
       SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX),
       SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP),
       positionsJson,
+      dayStartBalance,
+      dailyPnl,
+      tradesToday,
+      FormatTimestamp(TimeCurrent()),
       FormatTimestamp(TimeCurrent())
    );
 
@@ -581,7 +725,7 @@ void PollPendingInstructions()
 // Initialize bridge
 int OnInit()
 {
-   Print("Deriv Trading Bridge v1.08 initialized.");
+   Print("Deriv Trading Bridge v1.09 initialized.");
 
    BridgeId = StringFormat(
       "%I64d-%I64u-%s",

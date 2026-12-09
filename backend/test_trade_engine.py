@@ -19,23 +19,81 @@ smc_data = {
     "H1": {"success": True},
     "M15": {
         "success": True,
+        "candles_analyzed": 100,
         "market_structure": {"current_structure": "BULLISH"},
         "premium_discount": {"current_zone": "DISCOUNT"},
+        "liquidity": {
+            "sweeps": [
+                {
+                    "direction": "BULLISH",
+                    "liquidity": "SELL_SIDE",
+                    "sweep_index": 96,
+                }
+            ],
+            "inducements": [],
+        },
+        "order_blocks": [
+            {
+                "direction": "BULLISH",
+                "invalidated": False,
+                "fully_mitigated": False,
+                "bos_index": 97,
+            }
+        ],
+        "fair_value_gaps": [],
     },
     "M5": {
-    "success": True,
-    "market_structure": {"current_structure": "BULLISH"},
-    "swings": [
-        {
-            "swing_low": 2992,
-            "swing_high": 3010,
-            "index": 25,
-        }
-    ],
+        "success": True,
+        "candles_analyzed": 100,
+        "latest_candle": {
+            "timestamp": "2026-12-06T13:00:00",
+            "open": 100,
+            "high": 105,
+            "low": 99,
+            "close": 100,
+        },
+        "market_structure": {
+            "current_structure": "BULLISH",
+            "events": [
+                {
+                    "type": "BOS",
+                    "direction": "BULLISH",
+                    "break_index": 97,
+                }
+            ],
+        },
+        "swings": [
+            {
+                "swing_low": 2992,
+                "swing_high": 3010,
+                "index": 25,
+            }
+        ],
+        "order_blocks": [
+            {
+                "direction": "BULLISH",
+                "invalidated": False,
+                "fully_mitigated": False,
+                "bos_index": 97,
+                "zone_high": 105,
+                "zone_low": 100,
+            }
+        ],
+        "fair_value_gaps": [],
     },
     "M1": {
         "success": True,
-        "market_structure": {"current_structure": "BULLISH"},
+        "candles_analyzed": 100,
+        "market_structure": {
+            "current_structure": "BULLISH",
+            "events": [
+                {
+                    "type": "BOS",
+                    "direction": "BULLISH",
+                    "break_index": 97,
+                }
+            ],
+        },
     },
 }
 
@@ -256,16 +314,72 @@ bearish_smc = {
     "H1": {"success": True},
     "M15": {
         "success": True,
+        "candles_analyzed": 100,
         "market_structure": {"current_structure": "BEARISH"},
         "premium_discount": {"current_zone": "PREMIUM"},
+        "liquidity": {
+            "sweeps": [
+                {
+                    "direction": "BEARISH",
+                    "liquidity": "BUY_SIDE",
+                    "sweep_index": 96,
+                }
+            ],
+            "inducements": [],
+        },
+        "order_blocks": [],
+        "fair_value_gaps": [
+            {
+                "direction": "BEARISH",
+                "formation_index": 97,
+                "filled": False,
+            }
+        ],
     },
     "M5": {
         "success": True,
-        "market_structure": {"current_structure": "BEARISH"},
+        "candles_analyzed": 100,
+        "latest_candle": {
+            "timestamp": "2026-12-06T13:00:00",
+            "open": 104,
+            "high": 105,
+            "low": 99,
+            "close": 100,
+        },
+        "market_structure": {
+            "current_structure": "BEARISH",
+            "events": [
+                {
+                    "type": "CHoCH",
+                    "direction": "BEARISH",
+                    "break_index": 97,
+                }
+            ],
+        },
+        "order_blocks": [],
+        "fair_value_gaps": [
+            {
+                "direction": "BEARISH",
+                "formation_index": 97,
+                "filled": False,
+                "zone_high": 103,
+                "zone_low": 100,
+            }
+        ],
     },
     "M1": {
         "success": True,
-        "market_structure": {"current_structure": "BEARISH"},
+        "candles_analyzed": 100,
+        "market_structure": {
+            "current_structure": "BEARISH",
+            "events": [
+                {
+                    "type": "CHoCH",
+                    "direction": "BEARISH",
+                    "break_index": 97,
+                }
+            ],
+        },
     },
 }
 

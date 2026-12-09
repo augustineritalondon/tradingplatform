@@ -190,13 +190,15 @@ def analyze_trade_opportunity(
     risk_config,
     market_data,
     trading_state,
+    strategy_result=None,
 ):
-    # 1. Run strategy analysis
-    strategy_result = analyze_strategy(
-        symbol=symbol,
-        indicator_data=indicator_data,
-        smc_data=smc_data,
-    )
+    # 1. Reuse strategy analysis when already calculated by the caller.
+    if strategy_result is None:
+        strategy_result = analyze_strategy(
+            symbol=symbol,
+            indicator_data=indicator_data,
+            smc_data=smc_data,
+        )
 
     if not strategy_result["success"]:
         return {
