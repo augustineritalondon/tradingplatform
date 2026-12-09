@@ -7,8 +7,9 @@ from app.services.market_data import process_candles
 from app.services.strategy_engine import analyze_strategy
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from datetime import datetime
+from math import isfinite
 from typing import Optional
 
 from app.services.execution_engine import (
@@ -377,11 +378,11 @@ class AccountSnapshot(BaseModel):
     max_volume: float
     volume_step: float
     open_positions: list[dict]
+    day_start_balance: float = Field(gt=0, allow_inf_nan=False)
+    daily_pnl: float = Field(allow_inf_nan=False)
+    trades_today: int = Field(ge=0)
+    history_timestamp: datetime
     timestamp: datetime
-
-class TradingStateInput(BaseModel):
-    daily_loss_percentage: float
-    trades_today: int
 
 # ==============================
 # MT5 ACCOUNT SNAPSHOT ENDPOINTS
@@ -437,10 +438,7 @@ def get_data_age_seconds(timestamp):
 
 
 @app.post("/trade/analyze/{symbol}")
-async def analyze_live_market(
-    symbol: str,
-    trading_state: TradingStateInput,
-):
+async def analyze_live_market(symbol: str):
     # 1. Retrieve MT5 tick
     tick = latest_ticks.get(symbol)
 
@@ -494,6 +492,29 @@ async def analyze_live_market(
             "stage": "ACCOUNT",
             "message": "Account snapshot is stale or has an invalid timestamp",
             "account_age_seconds": account_age,
+        }
+
+    history_age = get_data_age_seconds(snapshot["history_timestamp"])
+    if history_age < -5 or history_age > 15:
+        return {
+            "success": False,
+            "stage": "ACCOUNT",
+            "message": "Daily account history is stale or has an invalid timestamp",
+            "history_age_seconds": history_age,
+        }
+
+    if (
+        not isfinite(snapshot["day_start_balance"])
+        or snapshot["day_start_balance"] <= 0
+        or not isfinite(snapshot["daily_pnl"])
+        or not isinstance(snapshot["trades_today"], int)
+        or isinstance(snapshot["trades_today"], bool)
+        or snapshot["trades_today"] < 0
+    ):
+        return {
+            "success": False,
+            "stage": "ACCOUNT",
+            "message": "Invalid daily account history metrics",
         }
 
     if tick.bid <= 0 or tick.ask <= 0 or tick.ask < tick.bid:
@@ -596,10 +617,15 @@ async def analyze_live_market(
             "message": "Invalid open positions data",
         }
 
+    daily_loss_percentage = max(
+        0.0,
+        -snapshot["daily_pnl"] / snapshot["day_start_balance"] * 100,
+    )
+
     current_trading_state = {
         "open_trades": len(open_positions),
-        "trades_today": trading_state.trades_today,
-        "daily_loss_percentage": trading_state.daily_loss_percentage,
+        "trades_today": snapshot["trades_today"],
+        "daily_loss_percentage": daily_loss_percentage,
     }
 
     # 10. Run complete strategy and risk assessment
