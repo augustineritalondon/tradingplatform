@@ -26,7 +26,7 @@ print("--------------------------")
 print(result)
 
 assert result["valid"] is False
-assert "missing_fields" in result
+assert "Missing risk configuration field:" in result["message"]
 
 
 # Test excessive risk per trade

@@ -133,7 +133,7 @@ def create_trade_instruction(
                 SELECT instruction_id
                 FROM trade_instructions
                 WHERE symbol = ?
-                AND status IN ('PENDING', 'EXECUTING')
+                AND status IN ('PENDING', 'EXECUTING', 'UNCERTAIN')
                 LIMIT 1
                 """,
                 (symbol,),
@@ -276,7 +276,7 @@ def update_execution_status(
     bridge_id=None,
     claim_token=None,
 ):
-    if status not in {"EXECUTED", "FAILED", "REJECTED", "DRY_RUN"}:
+    if status not in {"EXECUTED", "FAILED", "REJECTED", "DRY_RUN", "UNCERTAIN"}:
         return {"success": False, "message": "Invalid execution status"}
 
     if not bridge_id or not claim_token:
@@ -338,7 +338,7 @@ def get_execution_history():
         rows = connection.execute(
             """
             SELECT * FROM trade_instructions
-            WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED', 'DRY_RUN')
+            WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED', 'DRY_RUN', 'UNCERTAIN')
             ORDER BY created_at DESC
             """
         ).fetchall()
