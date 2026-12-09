@@ -53,7 +53,7 @@ def initialize_database():
         """)
 
 
-def instruction_to_dict(row):
+def instruction_to_dict(row, include_claim_token=False):
     instruction = dict(row)
 
     if instruction["execution_result"]:
@@ -62,6 +62,9 @@ def instruction_to_dict(row):
         )
     else:
         instruction["execution_result"] = None
+
+    if not include_claim_token:
+        instruction.pop("claim_token", None)
 
     return instruction
 
@@ -262,7 +265,7 @@ def claim_pending_instruction(symbol, bridge_id):
     return {
         "success": True,
         "claimed": True,
-        "instruction": instruction_to_dict(claimed),
+        "instruction": instruction_to_dict(claimed, include_claim_token=True),
     }
 
 
@@ -273,7 +276,7 @@ def update_execution_status(
     bridge_id=None,
     claim_token=None,
 ):
-    if status not in {"EXECUTED", "FAILED", "REJECTED"}:
+    if status not in {"EXECUTED", "FAILED", "REJECTED", "DRY_RUN"}:
         return {"success": False, "message": "Invalid execution status"}
 
     if not bridge_id or not claim_token:
@@ -335,7 +338,7 @@ def get_execution_history():
         rows = connection.execute(
             """
             SELECT * FROM trade_instructions
-            WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED')
+            WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED', 'DRY_RUN')
             ORDER BY created_at DESC
             """
         ).fetchall()

@@ -359,27 +359,100 @@ void SendCandles(
 }
 
 
-void PollPendingInstructions()
+string BridgeId;
+
+string ExtractJsonString(const string json, const string key)
 {
-   if(AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+   string quote = ShortToString(34);
+   string marker = quote + key + quote;
+
+   int keyPosition = StringFind(json, marker);
+   if(keyPosition < 0)
+      return "";
+
+   int colonPosition = StringFind(json, ":", keyPosition);
+   if(colonPosition < 0)
+      return "";
+
+   int valueStart = StringFind(json, quote, colonPosition + 1);
+   if(valueStart < 0)
+      return "";
+
+   int valueEnd = StringFind(json, quote, valueStart + 1);
+   if(valueEnd < 0)
+      return "";
+
+   return StringSubstr(json, valueStart + 1, valueEnd - valueStart - 1);
+}
+
+string ExtractJsonNumber(const string json, const string key)
+{
+   string quote = ShortToString(34);
+   string marker = quote + key + quote;
+
+   int keyPosition = StringFind(json, marker);
+   if(keyPosition < 0)
+      return "";
+
+   int colonPosition = StringFind(json, ":", keyPosition);
+   if(colonPosition < 0)
+      return "";
+
+   int start = colonPosition + 1;
+
+   while(start < StringLen(json))
    {
-      Print("Polling blocked: Demo account required.");
-      return;
+      ushort character = StringGetCharacter(json, start);
+      if(character != 32 && character != 9)
+         break;
+      start++;
    }
 
-   string symbol = _Symbol;
-   StringReplace(symbol, " ", "%20");
+   int end = start;
 
-   string url = BackendURL + "/execution/pending/" + symbol;
+   while(end < StringLen(json))
+   {
+      ushort character = StringGetCharacter(json, end);
+
+      if(character == 44 || character == 125 ||
+         character == 32 || character == 10 || character == 13)
+         break;
+
+      end++;
+   }
+
+   if(end <= start)
+      return "";
+
+   return StringSubstr(json, start, end - start);
+}
+
+
+void ReportDryRunStatus(const string instructionId, const string claimToken)
+{
+   string url = BackendURL + "/execution/" + instructionId + "/status";
+
+   string payload = StringFormat(
+      "{\"status\":\"DRY_RUN\",\"execution_result\":{\"mode\":\"DRY_RUN\",\"order_placed\":false,\"message\":\"Instruction validated; no order was sent.\"},\"bridge_id\":\"%s\",\"claim_token\":\"%s\"}",
+      BridgeId,
+      claimToken
+   );
 
    char request_data[];
    char response[];
    string response_headers;
 
+   StringToCharArray(payload, request_data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(request_data, ArraySize(request_data) - 1);
+
+   string headers = "Content-Type: application/json\r\n";
+
+   ResetLastError();
+
    int status = WebRequest(
-      "GET",
+      "POST",
       url,
-      "",
+      headers,
       5000,
       request_data,
       response,
@@ -388,21 +461,136 @@ void PollPendingInstructions()
 
    if(status == -1)
    {
-      Print("Polling failed. Error: ", GetLastError());
+      Print("Dry-run status reporting failed. Error: ", GetLastError());
       return;
    }
 
    string response_text = CharArrayToString(response);
 
-   Print("Pending instructions HTTP status: ", status);
-   Print("Pending instructions response: ", response_text);
+   if(status != 200 || StringFind(response_text, "\"success\":true") < 0)
+   {
+      Print("Dry-run status rejected. HTTP: ", status);
+      Print(response_text);
+      return;
+   }
+
+   Print("DRY_RUN successfully recorded by backend.");
+   Print("No MT5 order was placed. Instruction ID: ", instructionId);
+}
+
+void PollPendingInstructions()
+{
+   if(AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+   {
+      Print("Claim blocked: Demo account required.");
+      return;
+   }
+
+   string symbol = _Symbol;
+   StringReplace(symbol, " ", "%20");
+
+   string url = BackendURL + "/execution/claim/" + symbol;
+
+   string payload = StringFormat(
+      "{\"bridge_id\":\"%s\"}",
+      BridgeId
+   );
+
+   char request_data[];
+   char response[];
+   string response_headers;
+
+   StringToCharArray(payload, request_data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(request_data, ArraySize(request_data) - 1);
+
+   string headers = "Content-Type: application/json\r\n";
+
+   ResetLastError();
+
+   int status = WebRequest(
+      "POST",
+      url,
+      headers,
+      5000,
+      request_data,
+      response,
+      response_headers
+   );
+
+   if(status == -1)
+   {
+      Print("Instruction claim failed. Error: ", GetLastError());
+      return;
+   }
+
+   string response_text = CharArrayToString(response);
+
+   if(status != 200)
+   {
+      Print("Instruction claim rejected. HTTP: ", status);
+      Print(response_text);
+      return;
+   }
+
+   if(StringFind(response_text, "\"claimed\":true") < 0)
+      return;
+
+   string instructionId = ExtractJsonString(response_text, "instruction_id");
+   string direction = ExtractJsonString(response_text, "direction");
+   string claimToken = ExtractJsonString(response_text, "claim_token");
+
+   string volume = ExtractJsonNumber(response_text, "volume");
+   string entryPrice = ExtractJsonNumber(response_text, "entry_price");
+   string stopLoss = ExtractJsonNumber(response_text, "stop_loss");
+   string takeProfit = ExtractJsonNumber(response_text, "take_profit");
+
+   if(instructionId == "" || direction == "" || claimToken == "" ||
+      volume == "" || entryPrice == "" || stopLoss == "" || takeProfit == "")
+   {
+      Print("Claim response is incomplete. Instruction remains claimed.");
+      return;
+   }
+
+   Print("Trade instruction successfully claimed.");
+   Print("Instruction ID: ", instructionId);
+   Print("Direction: ", direction);
+   Print("Volume: ", volume);
+   Print("Entry: ", entryPrice);
+   Print("Stop Loss: ", stopLoss);
+   Print("Take Profit: ", takeProfit);
+   double parsedVolume = StringToDouble(volume);
+   double parsedEntry = StringToDouble(entryPrice);
+   double parsedStop = StringToDouble(stopLoss);
+   double parsedTarget = StringToDouble(takeProfit);
+
+   if((direction != "BUY" && direction != "SELL") ||
+      parsedVolume <= 0 || parsedEntry <= 0 ||
+      parsedStop <= 0 || parsedTarget <= 0 ||
+      (direction == "BUY" && !(parsedStop < parsedEntry && parsedEntry < parsedTarget)) ||
+      (direction == "SELL" && !(parsedTarget < parsedEntry && parsedEntry < parsedStop)))
+   {
+      Print("Claimed instruction failed dry-run validation. No order was placed.");
+      return;
+   }
+
+   Print("Claim token received. Instruction passed dry-run validation.");
+   ReportDryRunStatus(instructionId, claimToken);
 }
 
 
 // Initialize bridge
 int OnInit()
 {
-   Print("Deriv Trading Bridge v1.07 initialized.");
+   Print("Deriv Trading Bridge v1.08 initialized.");
+
+   BridgeId = StringFormat(
+      "%I64d-%I64u-%s",
+      AccountInfoInteger(ACCOUNT_LOGIN),
+      MagicNumber,
+      _Symbol
+   );
+
+   Print("Bridge identity: ", BridgeId);
 
    // Allow trade execution on demo accounts only
    ENUM_ACCOUNT_TRADE_MODE accountMode =
