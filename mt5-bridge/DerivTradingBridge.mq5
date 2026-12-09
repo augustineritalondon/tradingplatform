@@ -719,6 +719,208 @@ void ReportDryRunStatus(const string instructionId, const string claimToken)
    Print("No MT5 order was placed. Instruction ID: ", instructionId);
 }
 
+
+bool ReportExecutionStatus(
+   const string instructionId,
+   const string claimToken,
+   const string executionStatus,
+   const string executionResult
+)
+{
+   string url = BackendURL + "/execution/" + instructionId + "/status";
+
+   string payload = StringFormat(
+      "{\"status\":\"%s\",\"execution_result\":%s,"
+      "\"bridge_id\":\"%s\",\"claim_token\":\"%s\"}",
+      executionStatus,
+      executionResult,
+      BridgeId,
+      claimToken
+   );
+
+   char requestData[];
+   char response[];
+   string responseHeaders;
+
+   StringToCharArray(payload, requestData, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(requestData, ArraySize(requestData) - 1);
+
+   string headers = "Content-Type: application/json\r\n";
+
+   ResetLastError();
+
+   int httpStatus = WebRequest(
+      "POST",
+      url,
+      headers,
+      5000,
+      requestData,
+      response,
+      responseHeaders
+   );
+
+   string responseText = CharArrayToString(response);
+
+   if(httpStatus != 200 ||
+      StringFind(responseText, "\"success\":true") < 0)
+   {
+      Print("Execution status reporting failed. HTTP: ", httpStatus);
+      Print(responseText);
+      return false;
+   }
+
+   Print("Execution status recorded: ", executionStatus);
+   return true;
+}
+
+
+void ExecuteDemoInstruction(
+   const string instructionId,
+   const string claimToken,
+   const string direction,
+   const double volume,
+   const double stopLoss,
+   const double takeProfit
+)
+{
+   if(!EnableTradeExecution)
+   {
+      ReportDryRunStatus(instructionId, claimToken);
+      return;
+   }
+
+   if(AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Demo account required.");
+      return;
+   }
+
+   if(!AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) ||
+      !TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ||
+      !MQLInfoInteger(MQL_TRADE_ALLOWED))
+   {
+      ReportRejectedStatus(instructionId, claimToken, "MT5 trading permissions are disabled.");
+      return;
+   }
+
+   long tradeMode = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE);
+
+   if(tradeMode == SYMBOL_TRADE_MODE_DISABLED ||
+      tradeMode == SYMBOL_TRADE_MODE_CLOSEONLY ||
+      (direction == "BUY" && tradeMode == SYMBOL_TRADE_MODE_SHORTONLY) ||
+      (direction == "SELL" && tradeMode == SYMBOL_TRADE_MODE_LONGONLY))
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Symbol does not permit this trade direction.");
+      return;
+   }
+
+   double minimumVolume = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maximumVolume = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double volumeStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   if(volumeStep <= 0 || volume < minimumVolume ||
+      volume > maximumVolume ||
+      MathAbs(volume / volumeStep - MathRound(volume / volumeStep)) > 0.000001)
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Volume does not match broker limits.");
+      return;
+   }
+
+   MqlTick tick;
+
+   if(!SymbolInfoTick(_Symbol, tick) || tick.bid <= 0 || tick.ask <= 0)
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Valid market prices are unavailable.");
+      return;
+   }
+
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double minimumStopDistance =
+      (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
+
+   if(direction == "BUY")
+   {
+      if(stopLoss >= tick.bid || takeProfit <= tick.ask ||
+         tick.bid - stopLoss < minimumStopDistance ||
+         takeProfit - tick.ask < minimumStopDistance)
+      {
+         ReportRejectedStatus(instructionId, claimToken, "BUY stop-loss or take-profit is invalid for current prices.");
+         return;
+      }
+   }
+   else if(direction == "SELL")
+   {
+      if(stopLoss <= tick.ask || takeProfit >= tick.bid ||
+         stopLoss - tick.ask < minimumStopDistance ||
+         tick.bid - takeProfit < minimumStopDistance)
+      {
+         ReportRejectedStatus(instructionId, claimToken, "SELL stop-loss or take-profit is invalid for current prices.");
+         return;
+      }
+   }
+   else
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Unsupported trade direction.");
+      return;
+   }
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(MaxDeviationPoints);
+
+   if(!trade.SetTypeFillingBySymbol(_Symbol))
+   {
+      ReportRejectedStatus(instructionId, claimToken, "Unable to configure broker order filling.");
+      return;
+   }
+
+   bool requestAccepted = false;
+
+   if(direction == "BUY")
+      requestAccepted = trade.Buy(volume, _Symbol, 0.0, stopLoss, takeProfit, "DTP demo");
+   else
+      requestAccepted = trade.Sell(volume, _Symbol, 0.0, stopLoss, takeProfit, "DTP demo");
+
+   uint retcode = trade.ResultRetcode();
+
+   if(retcode == TRADE_RETCODE_DONE ||
+      retcode == TRADE_RETCODE_DONE_PARTIAL)
+   {
+      string result = StringFormat(
+         "{\"mode\":\"DEMO\",\"order_placed\":true,"
+         "\"request_accepted\":%s,\"retcode\":%u,"
+         "\"order\":%I64u,\"deal\":%I64u,"
+         "\"volume\":%.8f,\"price\":%.8f}",
+         requestAccepted ? "true" : "false",
+         retcode,
+         trade.ResultOrder(),
+         trade.ResultDeal(),
+         trade.ResultVolume(),
+         trade.ResultPrice()
+      );
+
+      ReportExecutionStatus(instructionId, claimToken, "EXECUTED", result);
+      return;
+   }
+
+   string uncertainResult = StringFormat(
+      "{\"mode\":\"DEMO\",\"order_placed\":\"UNKNOWN\","
+      "\"request_accepted\":%s,\"retcode\":%u,"
+      "\"order\":%I64u,\"deal\":%I64u,"
+      "\"volume\":%.8f,\"price\":%.8f}",
+      requestAccepted ? "true" : "false",
+      retcode,
+      trade.ResultOrder(),
+      trade.ResultDeal(),
+      trade.ResultVolume(),
+      trade.ResultPrice()
+   );
+
+   Print("Broker execution outcome requires reconciliation. Retcode: ", retcode);
+   Print(trade.ResultRetcodeDescription());
+
+   ReportExecutionStatus(instructionId, claimToken, "UNCERTAIN", uncertainResult);
+}
+
 void PollPendingInstructions()
 {
    if(AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
@@ -819,8 +1021,16 @@ void PollPendingInstructions()
       return;
    }
 
-   Print("Claim token received. Instruction passed dry-run validation.");
-   ReportDryRunStatus(instructionId, claimToken);
+   Print("Claim token received. Instruction passed validation.");
+
+   ExecuteDemoInstruction(
+      instructionId,
+      claimToken,
+      direction,
+      parsedVolume,
+      parsedStop,
+      parsedTarget
+   );
 }
 
 
