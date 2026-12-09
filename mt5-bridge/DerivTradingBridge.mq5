@@ -622,6 +622,53 @@ string ExtractJsonNumber(const string json, const string key)
 }
 
 
+void ReportRejectedStatus(
+   const string instructionId,
+   const string claimToken,
+   const string message
+)
+{
+   string url = BackendURL + "/execution/" + instructionId + "/status";
+
+   string payload = StringFormat(
+      "{\"status\":\"REJECTED\",\"execution_result\":{\"mode\":\"VALIDATION_REJECTED\",\"order_placed\":false,\"message\":\"%s\"},\"bridge_id\":\"%s\",\"claim_token\":\"%s\"}",
+      message,
+      BridgeId,
+      claimToken
+   );
+
+   char request_data[];
+   char response[];
+   string response_headers;
+   StringToCharArray(payload, request_data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(request_data, ArraySize(request_data) - 1);
+
+   string headers = "Content-Type: application/json\r\n";
+   ResetLastError();
+
+   int status = WebRequest(
+      "POST", url, headers, 5000,
+      request_data, response, response_headers
+   );
+
+   if(status == -1)
+   {
+      Print("Rejected status reporting failed. Error: ", GetLastError());
+      return;
+   }
+
+   string response_text = CharArrayToString(response);
+
+   if(status != 200 || StringFind(response_text, "\"success\":true") < 0)
+   {
+      Print("Rejected status update failed. HTTP: ", status);
+      Print(response_text);
+      return;
+   }
+
+   Print("Invalid instruction successfully marked REJECTED: ", instructionId);
+}
+
 void ReportDryRunStatus(const string instructionId, const string claimToken)
 {
    string url = BackendURL + "/execution/" + instructionId + "/status";
@@ -763,7 +810,12 @@ void PollPendingInstructions()
       (direction == "BUY" && !(parsedStop < parsedEntry && parsedEntry < parsedTarget)) ||
       (direction == "SELL" && !(parsedTarget < parsedEntry && parsedEntry < parsedStop)))
    {
-      Print("Claimed instruction failed dry-run validation. No order was placed.");
+      Print("Claimed instruction failed validation. No order was placed.");
+      ReportRejectedStatus(
+         instructionId,
+         claimToken,
+         "Instruction failed direction, volume, or price validation."
+      );
       return;
    }
 
