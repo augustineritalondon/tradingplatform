@@ -32,6 +32,7 @@ string timeframeNames[5] =
 };
 
 datetime lastCandleTimes[5];
+datetime lastObservedServerDayStart = 0;
 
 // Format datetime as ISO timestamp
 string FormatTimestamp(datetime value)
@@ -115,19 +116,18 @@ void SendMarketTick()
 }
 
 
-// Calculate account-wide daily trading metrics from MT5 history.
+// Return the beginning of the current MT5 server day.
 datetime GetServerDayStart()
 {
    MqlDateTime day;
    TimeToStruct(TimeCurrent(), day);
-
    day.hour = 0;
    day.min = 0;
    day.sec = 0;
-
    return StructToTime(day);
 }
 
+// Check whether a position ID has already been counted.
 bool PositionIdExists(ulong &positionIds[], ulong positionId)
 {
    for(int i = 0; i < ArraySize(positionIds); i++)
@@ -135,12 +135,98 @@ bool PositionIdExists(ulong &positionIds[], ulong positionId)
       if(positionIds[i] == positionId)
          return true;
    }
-
    return false;
 }
 
+// Build a persistent, account-specific daily equity baseline key.
+string GetDailyEquityBaselineKey()
+{
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   ulong serverHash = 5381;
+
+   for(int i = 0; i < StringLen(server); i++)
+   {
+      serverHash = (serverHash * 33 + (ulong)StringGetCharacter(server, i))
+                   % 2147483647;
+   }
+
+   MqlDateTime day;
+   TimeToStruct(TimeCurrent(), day);
+
+   return StringFormat(
+      "DTP_EQ_%I64d_%I64u_%04d%02d%02d",
+      AccountInfoInteger(ACCOUNT_LOGIN),
+      serverHash,
+      day.year,
+      day.mon,
+      day.day
+   );
+}
+
+// Retrieve today's saved baseline, or capture it after an observed server-day transition.
+bool GetDailyEquityBaseline(double &dayStartEquity)
+{
+   datetime now = TimeCurrent();
+   datetime dayStart = GetServerDayStart();
+   int secondsSinceMidnight = (int)(now - dayStart);
+   string key = GetDailyEquityBaselineKey();
+
+   if(GlobalVariableCheck(key))
+   {
+      dayStartEquity = GlobalVariableGet(key);
+
+      if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
+      {
+         Print("SAFETY BLOCK: Stored daily equity baseline is invalid.");
+         return false;
+      }
+
+      lastObservedServerDayStart = dayStart;
+      return true;
+   }
+
+   // Capture only if this EA observed the transition into the new server day.
+   if(dayStart <= lastObservedServerDayStart ||
+      secondsSinceMidnight < 0 ||
+      secondsSinceMidnight > 30)
+   {
+      Print(
+         "SAFETY BLOCK: No trusted equity baseline for today. ",
+         "The EA must observe the next server-day transition."
+      );
+      return false;
+   }
+
+   dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+
+   if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
+   {
+      Print("SAFETY BLOCK: Current equity cannot establish a valid baseline.");
+      return false;
+   }
+
+   if(GlobalVariableSet(key, dayStartEquity) == 0)
+   {
+      Print("Failed to persist daily equity baseline: ", GetLastError());
+      return false;
+   }
+
+   GlobalVariablesFlush();
+   lastObservedServerDayStart = dayStart;
+
+   Print(
+      "Daily start-of-day equity baseline saved: ",
+      dayStartEquity,
+      " | Server date: ",
+      TimeToString(dayStart, TIME_DATE)
+   );
+
+   return true;
+}
+
+// Calculate daily P/L from equity and today's unique opened positions.
 bool CalculateDailyAccountMetrics(
-   double &dayStartBalance,
+   double &dayStartEquity,
    double &dailyPnl,
    int &tradesToday
 )
@@ -148,46 +234,29 @@ bool CalculateDailyAccountMetrics(
    datetime now = TimeCurrent();
    datetime dayStart = GetServerDayStart();
 
+   if(!GetDailyEquityBaseline(dayStartEquity))
+      return false;
+
    if(!HistorySelect(dayStart, now))
    {
       Print("Unable to select today's MT5 account history: ", GetLastError());
       return false;
    }
 
-   double totalAccountCashFlow = 0.0;
-   dailyPnl = 0.0;
-   tradesToday = 0;
-
    ulong openedPositionIds[];
-
    int totalDeals = HistoryDealsTotal();
 
    for(int i = 0; i < totalDeals; i++)
    {
       ulong dealTicket = HistoryDealGetTicket(i);
-
       if(dealTicket == 0)
          continue;
-
-      double dealCashFlow =
-         HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
-         HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
-         HistoryDealGetDouble(dealTicket, DEAL_COMMISSION) +
-         HistoryDealGetDouble(dealTicket, DEAL_FEE);
-
-      // All account cash flows are used to reconstruct the
-      // balance at the beginning of the server day.
-      totalAccountCashFlow += dealCashFlow;
 
       ulong positionId =
          (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID);
 
       if(positionId == 0)
          continue;
-
-      // Include trading-related cash flows, excluding deposits
-      // and other account operations without a position ID.
-      dailyPnl += dealCashFlow;
 
       long entryType =
          HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
@@ -205,33 +274,14 @@ bool CalculateDailyAccountMetrics(
 
    tradesToday = ArraySize(openedPositionIds);
 
-   // Include floating profit/loss for positions opened today.
-   for(int i = 0; i < PositionsTotal(); i++)
+   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(!MathIsValidNumber(currentEquity))
    {
-      ulong ticket = PositionGetTicket(i);
-
-      if(ticket == 0)
-         continue;
-
-      datetime positionOpenTime =
-         (datetime)PositionGetInteger(POSITION_TIME);
-
-      if(positionOpenTime >= dayStart)
-      {
-         dailyPnl +=
-            PositionGetDouble(POSITION_PROFIT) +
-            PositionGetDouble(POSITION_SWAP);
-      }
-   }
-
-   dayStartBalance =
-      AccountInfoDouble(ACCOUNT_BALANCE) - totalAccountCashFlow;
-
-   if(dayStartBalance <= 0)
-   {
-      Print("Invalid reconstructed day-start balance: ", dayStartBalance);
+      Print("Current account equity is invalid.");
       return false;
    }
+
+   dailyPnl = currentEquity - dayStartEquity;
 
    return true;
 }
@@ -290,12 +340,12 @@ void SendAccountSnapshot()
 
    positionsJson += "]";
 
-   double dayStartBalance = 0.0;
+   double dayStartEquity = 0.0;
    double dailyPnl = 0.0;
    int tradesToday = 0;
 
    if(!CalculateDailyAccountMetrics(
-      dayStartBalance,
+      dayStartEquity,
       dailyPnl,
       tradesToday
    ))
@@ -322,7 +372,7 @@ void SendAccountSnapshot()
       "\"max_volume\":%.8f,"
       "\"volume_step\":%.8f,"
       "\"open_positions\":%s,"
-      "\"day_start_balance\":%.2f,"
+      "\"day_start_equity\":%.2f,"
       "\"daily_pnl\":%.2f,"
       "\"trades_today\":%d,"
       "\"history_timestamp\":\"%s\","
@@ -344,7 +394,7 @@ void SendAccountSnapshot()
       SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX),
       SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP),
       positionsJson,
-      dayStartBalance,
+      dayStartEquity,
       dailyPnl,
       tradesToday,
       FormatTimestamp(TimeCurrent()),
@@ -759,6 +809,8 @@ int OnInit()
    }
 
    Print("Demo account verified. Trade execution safety check passed.");
+
+   lastObservedServerDayStart = GetServerDayStart();
 
    if(!EventSetTimer(5))
    {

@@ -378,7 +378,7 @@ class AccountSnapshot(BaseModel):
     max_volume: float
     volume_step: float
     open_positions: list[dict]
-    day_start_balance: float = Field(gt=0, allow_inf_nan=False)
+    day_start_equity: float = Field(gt=0, allow_inf_nan=False)
     daily_pnl: float = Field(allow_inf_nan=False)
     trades_today: int = Field(ge=0)
     history_timestamp: datetime
@@ -504,8 +504,8 @@ async def analyze_live_market(symbol: str):
         }
 
     if (
-        not isfinite(snapshot["day_start_balance"])
-        or snapshot["day_start_balance"] <= 0
+        not isfinite(snapshot["day_start_equity"])
+        or snapshot["day_start_equity"] <= 0
         or not isfinite(snapshot["daily_pnl"])
         or not isinstance(snapshot["trades_today"], int)
         or isinstance(snapshot["trades_today"], bool)
@@ -619,7 +619,7 @@ async def analyze_live_market(symbol: str):
 
     daily_loss_percentage = max(
         0.0,
-        -snapshot["daily_pnl"] / snapshot["day_start_balance"] * 100,
+        -snapshot["daily_pnl"] / snapshot["day_start_equity"] * 100,
     )
 
     current_trading_state = {
