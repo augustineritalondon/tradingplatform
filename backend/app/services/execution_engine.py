@@ -206,11 +206,81 @@ def get_pending_instructions(symbol=None):
         "instructions": instructions,
     }
 
+def mark_stale_executions_uncertain(timeout_seconds=120):
+    if timeout_seconds <= 0:
+        raise ValueError("Timeout must be positive")
+
+    now = datetime.now(timezone.utc)
+    cutoff = now.timestamp() - timeout_seconds
+
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        rows = connection.execute(
+            """
+            SELECT instruction_id, claimed_at
+            FROM trade_instructions
+            WHERE status = 'EXECUTING'
+            AND claimed_at IS NOT NULL
+            """
+        ).fetchall()
+
+        recovered = 0
+
+        for row in rows:
+            try:
+                claimed_at = datetime.fromisoformat(
+                    row["claimed_at"]
+                )
+
+                if claimed_at.tzinfo is None:
+                    claimed_at = claimed_at.replace(
+                        tzinfo=timezone.utc
+                    )
+
+                if claimed_at.timestamp() >= cutoff:
+                    continue
+
+                result = {
+                    "reason": "Execution claim timed out",
+                    "recovery": "STALE_EXECUTION_CLAIM",
+                    "message": (
+                        "Broker execution outcome must be reconciled "
+                        "before any retry."
+                    ),
+                }
+
+                connection.execute(
+                    """
+                    UPDATE trade_instructions
+                    SET status = 'UNCERTAIN',
+                        execution_result = ?
+                    WHERE instruction_id = ?
+                    AND status = 'EXECUTING'
+                    """,
+                    (
+                        json.dumps(result),
+                        row["instruction_id"],
+                    ),
+                )
+
+                recovered += 1
+
+            except (ValueError, TypeError):
+                continue
+
+    return {
+        "success": True,
+        "recovered": recovered,
+        "message": "Stale execution recovery completed",
+    }
+
 
 def claim_pending_instruction(symbol, bridge_id):
     if not symbol or not bridge_id:
         return {"success": False, "message": "Symbol and bridge ID are required"}
 
+    mark_stale_executions_uncertain()
     claim_token = secrets.token_urlsafe(32)
 
     with get_connection() as connection:
