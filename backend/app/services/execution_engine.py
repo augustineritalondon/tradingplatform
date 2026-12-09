@@ -1,22 +1,73 @@
+import json
+import math
+import os
+import secrets
+import sqlite3
 
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
-from threading import Lock
 
 
-# ==============================
-# EXECUTION STORAGE
-# ==============================
-
-pending_orders = {}
-execution_history = {}
-
-execution_lock = Lock()
+DB_PATH = Path(
+    os.getenv(
+        "TRADING_DB_PATH",
+        str(Path(__file__).resolve().parents[2] / "data" / "execution.db"),
+    )
+)
 
 
-# ==============================
-# CREATE TRADE INSTRUCTION
-# ==============================
+def get_connection():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    connection = sqlite3.connect(DB_PATH, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 10000")
+    return connection
+
+
+def initialize_database():
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS trade_instructions (
+                instruction_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                volume REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                stop_loss REAL NOT NULL,
+                take_profit REAL NOT NULL,
+                risk_amount REAL NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                execution_result TEXT,
+                claimed_by TEXT,
+                claim_token TEXT,
+                claimed_at TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_execution_status_symbol
+            ON trade_instructions(status, symbol, created_at)
+        """)
+
+
+def instruction_to_dict(row):
+    instruction = dict(row)
+
+    if instruction["execution_result"]:
+        instruction["execution_result"] = json.loads(
+            instruction["execution_result"]
+        )
+    else:
+        instruction["execution_result"] = None
+
+    return instruction
+
+
+initialize_database()
+
 
 def create_trade_instruction(
     symbol,
@@ -27,43 +78,29 @@ def create_trade_instruction(
     take_profit,
     risk_amount,
 ):
-    if direction not in ("BUY", "SELL"):
-        return {
-            "success": False,
-            "message": "Invalid trade direction",
-        }
+    if not symbol or direction not in ("BUY", "SELL"):
+        return {"success": False, "message": "Invalid symbol or direction"}
+
+    values = [volume, entry_price, stop_loss, take_profit, risk_amount]
+
+    if not all(
+        isinstance(value, (int, float))
+        and math.isfinite(value)
+        for value in values
+    ):
+        return {"success": False, "message": "Invalid numeric trade values"}
 
     if volume <= 0:
-        return {
-            "success": False,
-            "message": "Trade volume must be positive",
-        }
+        return {"success": False, "message": "Trade volume must be positive"}
 
-    if entry_price <= 0 or stop_loss <= 0 or take_profit <= 0:
-        return {
-            "success": False,
-            "message": "Trade prices must be positive",
-        }
+    if min(entry_price, stop_loss, take_profit, risk_amount) <= 0:
+        return {"success": False, "message": "Trade prices and risk must be positive"}
 
-    if direction == "BUY":
-        if not stop_loss < entry_price < take_profit:
-            return {
-                "success": False,
-                "message": "Invalid BUY price configuration",
-            }
+    if direction == "BUY" and not stop_loss < entry_price < take_profit:
+        return {"success": False, "message": "Invalid BUY price configuration"}
 
-    if direction == "SELL":
-        if not take_profit < entry_price < stop_loss:
-            return {
-                "success": False,
-                "message": "Invalid SELL price configuration",
-            }
-
-    if risk_amount <= 0:
-        return {
-            "success": False,
-            "message": "Risk amount must be positive",
-        }
+    if direction == "SELL" and not take_profit < entry_price < stop_loss:
+        return {"success": False, "message": "Invalid SELL price configuration"}
 
     instruction_id = str(uuid4())
 
@@ -79,24 +116,57 @@ def create_trade_instruction(
         "status": "PENDING",
         "created_at": datetime.now(timezone.utc).isoformat(),
         "execution_result": None,
+        "claimed_by": None,
+        "claim_token": None,
+        "claimed_at": None,
     }
 
-    with execution_lock:
-        for existing in pending_orders.values():
-            if (
-                existing["symbol"] == symbol
-                and existing["status"] in {"PENDING", "EXECUTING"}
-            ):
+    try:
+        with get_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            existing = connection.execute(
+                """
+                SELECT instruction_id
+                FROM trade_instructions
+                WHERE symbol = ?
+                AND status IN ('PENDING', 'EXECUTING')
+                LIMIT 1
+                """,
+                (symbol,),
+            ).fetchone()
+
+            if existing:
                 return {
                     "success": False,
-                    "message": (
-                        "An active instruction already exists "
-                        "for this symbol"
-                    ),
+                    "message": "An active instruction already exists for this symbol",
                     "existing_instruction_id": existing["instruction_id"],
                 }
 
-        pending_orders[instruction_id] = instruction
+            connection.execute(
+                """
+                INSERT INTO trade_instructions (
+                    instruction_id, symbol, direction, volume,
+                    entry_price, stop_loss, take_profit, risk_amount,
+                    status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                """,
+                (
+                    instruction_id,
+                    symbol,
+                    direction,
+                    volume,
+                    entry_price,
+                    stop_loss,
+                    take_profit,
+                    risk_amount,
+                    instruction["created_at"],
+                ),
+            )
+
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Database error: {error}"}
 
     return {
         "success": True,
@@ -105,112 +175,183 @@ def create_trade_instruction(
     }
 
 
-# ==============================
-# GET PENDING INSTRUCTIONS
-# ==============================
-
 def get_pending_instructions(symbol=None):
-    with execution_lock:
-        instructions = []
+    with get_connection() as connection:
+        if symbol:
+            rows = connection.execute(
+                """
+                SELECT * FROM trade_instructions
+                WHERE status = 'PENDING' AND symbol = ?
+                ORDER BY created_at ASC
+                """,
+                (symbol,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """
+                SELECT * FROM trade_instructions
+                WHERE status = 'PENDING'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
 
-        for instruction in pending_orders.values():
-            if instruction["status"] != "PENDING":
-                continue
+    instructions = [instruction_to_dict(row) for row in rows]
 
-            if symbol and instruction["symbol"] != symbol:
-                continue
-
-            instructions.append(instruction.copy())
-
-        return {
-            "success": True,
-            "count": len(instructions),
-            "instructions": instructions,
-        }
+    return {
+        "success": True,
+        "count": len(instructions),
+        "instructions": instructions,
+    }
 
 
-# ==============================
-# UPDATE EXECUTION STATUS
-# ==============================
+def claim_pending_instruction(symbol, bridge_id):
+    if not symbol or not bridge_id:
+        return {"success": False, "message": "Symbol and bridge ID are required"}
+
+    claim_token = secrets.token_urlsafe(32)
+
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute(
+            """
+            SELECT instruction_id
+            FROM trade_instructions
+            WHERE symbol = ? AND status = 'PENDING'
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            (symbol,),
+        ).fetchone()
+
+        if row is None:
+            return {
+                "success": True,
+                "claimed": False,
+                "message": "No pending instruction available",
+            }
+
+        claimed_at = datetime.now(timezone.utc).isoformat()
+
+        result = connection.execute(
+            """
+            UPDATE trade_instructions
+            SET status = 'EXECUTING',
+                claimed_by = ?,
+                claim_token = ?,
+                claimed_at = ?
+            WHERE instruction_id = ? AND status = 'PENDING'
+            """,
+            (bridge_id, claim_token, claimed_at, row["instruction_id"]),
+        )
+
+        if result.rowcount != 1:
+            return {
+                "success": False,
+                "message": "Instruction could not be claimed",
+            }
+
+        claimed = connection.execute(
+            """
+            SELECT * FROM trade_instructions
+            WHERE instruction_id = ?
+            """,
+            (row["instruction_id"],),
+        ).fetchone()
+
+    return {
+        "success": True,
+        "claimed": True,
+        "instruction": instruction_to_dict(claimed),
+    }
+
 
 def update_execution_status(
     instruction_id,
     status,
     execution_result=None,
+    bridge_id=None,
+    claim_token=None,
 ):
-    allowed_statuses = {
-        "EXECUTING",
-        "EXECUTED",
-        "FAILED",
-        "REJECTED",
-    }
+    if status not in {"EXECUTED", "FAILED", "REJECTED"}:
+        return {"success": False, "message": "Invalid execution status"}
 
-    if status not in allowed_statuses:
+    if not bridge_id or not claim_token:
         return {
             "success": False,
-            "message": "Invalid execution status",
+            "message": "Bridge ID and claim token are required",
         }
 
-    with execution_lock:
-        instruction = pending_orders.get(instruction_id)
+    serialized_result = json.dumps(execution_result) if execution_result is not None else None
+
+    with get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        instruction = connection.execute(
+            """
+            SELECT * FROM trade_instructions
+            WHERE instruction_id = ?
+            """,
+            (instruction_id,),
+        ).fetchone()
 
         if instruction is None:
+            return {"success": False, "message": "Trade instruction not found"}
+
+        if instruction["status"] != "EXECUTING":
             return {
                 "success": False,
-                "message": "Trade instruction not found",
+                "message": "Instruction is not currently executing",
             }
 
-        current_status = instruction["status"]
-
-        if current_status != "PENDING" and not (
-            current_status == "EXECUTING"
-            and status in {"EXECUTED", "FAILED", "REJECTED"}
+        if instruction["claimed_by"] != bridge_id or not secrets.compare_digest(
+            instruction["claim_token"] or "",
+            claim_token,
         ):
             return {
                 "success": False,
-                "message": "Invalid execution status transition",
+                "message": "Invalid bridge identity or claim token",
             }
 
-        instruction["status"] = status
-        instruction["execution_result"] = execution_result
-
-        if status in {"EXECUTED", "FAILED", "REJECTED"}:
-            execution_history[instruction_id] = instruction.copy()
-            pending_orders.pop(instruction_id)
+        connection.execute(
+            """
+            UPDATE trade_instructions
+            SET status = ?, execution_result = ?
+            WHERE instruction_id = ?
+            """,
+            (status, serialized_result, instruction_id),
+        )
 
     return {
         "success": True,
-        "message": "Execution status updated",
+        "message": "Execution result saved",
         "instruction_id": instruction_id,
         "status": status,
     }
 
 
-# ==============================
-# GET EXECUTION HISTORY
-# ==============================
-
 def get_execution_history():
-    with execution_lock:
-        return {
-            "success": True,
-            "count": len(execution_history),
-            "history": list(execution_history.values()),
-        }
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM trade_instructions
+            WHERE status IN ('EXECUTED', 'FAILED', 'REJECTED')
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
 
+    history = [instruction_to_dict(row) for row in rows]
 
+    return {
+        "success": True,
+        "count": len(history),
+        "history": history,
+    }
 
-# ==============================
-# CREATE INSTRUCTION FROM APPROVED TRADE
-# ==============================
 
 def create_instruction_from_approved_trade(trade_result):
-
     if not isinstance(trade_result, dict):
-        return {
-            "success": False,
-            "message": "Invalid trade result",
-        }
+        return {"success": False, "message": "Invalid trade result"}
 
     if (
         trade_result.get("success") is not True
@@ -224,16 +365,10 @@ def create_instruction_from_approved_trade(trade_result):
     risk_assessment = trade_result.get("risk_assessment")
 
     if not isinstance(risk_assessment, dict):
-        return {
-            "success": False,
-            "message": "Missing risk assessment",
-        }
+        return {"success": False, "message": "Missing risk assessment"}
 
     if risk_assessment.get("approved") is not True:
-        return {
-            "success": False,
-            "message": "Risk assessment is not approved",
-        }
+        return {"success": False, "message": "Risk assessment is not approved"}
 
     required_fields = [
         "direction",

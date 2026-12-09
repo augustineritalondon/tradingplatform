@@ -14,6 +14,7 @@ from typing import Optional
 from app.services.execution_engine import (
     create_instruction_from_approved_trade,
     get_pending_instructions,
+    claim_pending_instruction,
     update_execution_status,
     get_execution_history,
 )
@@ -174,9 +175,15 @@ async def receive_candles(batch: CandleBatch):
         "rejected_count": processed["rejected_count"],
     }
 
+class ExecutionClaimRequest(BaseModel):
+    bridge_id: str
+
+
 class ExecutionStatusUpdate(BaseModel):
     status: str
     execution_result: Optional[dict] = None
+    bridge_id: str
+    claim_token: str
 
 
 
@@ -320,6 +327,17 @@ async def fetch_pending_instructions(symbol: str):
     return get_pending_instructions(symbol)
 
 
+@app.post("/execution/claim/{symbol}")
+async def claim_execution_instruction(
+    symbol: str,
+    request: ExecutionClaimRequest,
+):
+    return claim_pending_instruction(
+        symbol=symbol,
+        bridge_id=request.bridge_id,
+    )
+
+
 @app.post("/execution/{instruction_id}/status")
 async def report_execution_status(
     instruction_id: str,
@@ -330,6 +348,8 @@ async def report_execution_status(
         instruction_id=instruction_id,
         status=update.status,
         execution_result=update.execution_result,
+        bridge_id=update.bridge_id,
+        claim_token=update.claim_token,
     )
 
 
