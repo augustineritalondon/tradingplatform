@@ -164,13 +164,276 @@ string GetDailyEquityBaselineKey()
 }
 
 // Retrieve today's saved baseline, or capture it after an observed server-day transition.
+
+// Add a position ID to an array only if it is not already present.
+bool AddUniqueRecoveryPositionId(ulong &ids[], ulong positionId)
+{
+   if(positionId == 0)
+      return true;
+
+   for(int i = 0; i < ArraySize(ids); i++)
+   {
+      if(ids[i] == positionId)
+         return true;
+   }
+
+   int oldSize = ArraySize(ids);
+   int newSize = ArrayResize(ids, oldSize + 1);
+
+   if(newSize != oldSize + 1)
+      return false;
+
+   ids[newSize - 1] = positionId;
+   return true;
+}
+
+bool RecoveryPositionIdExists(ulong &ids[], ulong positionId)
+{
+   for(int i = 0; i < ArraySize(ids); i++)
+   {
+      if(ids[i] == positionId)
+         return true;
+   }
+
+   return false;
+}
+
+// Detect positions that crossed server midnight.
+bool CheckOvernightPositions(
+   datetime dayStart,
+   datetime now,
+   bool &hasOvernightPosition
+)
+{
+   hasOvernightPosition = false;
+
+   if(!HistorySelect(0, LONG_MAX))
+   {
+      Print("Historical recovery blocked: unable to inspect deal history. Error: ", GetLastError());
+      return false;
+   }
+
+   ulong beforeDayIds[];
+   ulong todayPositionIds[];
+   ulong todayOpenedIds[];
+   ulong todayClosedIds[];
+
+   int totalDeals = HistoryDealsTotal();
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+      {
+         Print("Historical recovery blocked: unable to read a history deal.");
+         return false;
+      }
+
+      datetime dealTime =
+         (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+
+      ulong positionId =
+         (ulong)HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+
+      if(positionId == 0)
+         continue;
+
+      if(dealTime < dayStart)
+      {
+         if(!AddUniqueRecoveryPositionId(beforeDayIds, positionId))
+         {
+            Print("Historical recovery blocked: position history allocation failed.");
+            return false;
+         }
+      }
+      else
+      {
+         if(!AddUniqueRecoveryPositionId(todayPositionIds, positionId))
+         {
+            Print("Historical recovery blocked: position history allocation failed.");
+            return false;
+         }
+
+         long entry =
+            HistoryDealGetInteger(ticket, DEAL_ENTRY);
+
+         if(entry == DEAL_ENTRY_IN ||
+            entry == DEAL_ENTRY_INOUT)
+         {
+            if(!AddUniqueRecoveryPositionId(todayOpenedIds, positionId))
+            {
+               Print("Historical recovery blocked: position history allocation failed.");
+               return false;
+            }
+         }
+
+         if(entry == DEAL_ENTRY_OUT ||
+            entry == DEAL_ENTRY_OUT_BY ||
+            entry == DEAL_ENTRY_INOUT)
+         {
+            if(!AddUniqueRecoveryPositionId(todayClosedIds, positionId))
+            {
+               Print("Historical recovery blocked: position history allocation failed.");
+               return false;
+            }
+         }
+      }
+   }
+
+   // A position with activity before and after midnight crossed midnight.
+   for(int i = 0; i < ArraySize(todayPositionIds); i++)
+   {
+      if(RecoveryPositionIdExists(beforeDayIds, todayPositionIds[i]))
+      {
+         hasOvernightPosition = true;
+         Print("Historical recovery blocked: a position has activity on both sides of midnight.");
+         return true;
+      }
+   }
+
+   // A position closed today without an opening deal today may be overnight.
+   for(int i = 0; i < ArraySize(todayClosedIds); i++)
+   {
+      if(!RecoveryPositionIdExists(todayOpenedIds, todayClosedIds[i]))
+      {
+         hasOvernightPosition = true;
+         Print("Historical recovery blocked: a position closed today without a verified opening deal today.");
+         return true;
+      }
+   }
+
+   // Check positions that are still open.
+   int totalPositions = PositionsTotal();
+
+   for(int i = 0; i < totalPositions; i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0)
+      {
+         Print("Historical recovery blocked: unable to inspect an open position.");
+         return false;
+      }
+
+      datetime positionTime =
+         (datetime)PositionGetInteger(POSITION_TIME);
+
+      if(positionTime < dayStart)
+      {
+         hasOvernightPosition = true;
+         Print("Historical recovery blocked: an open position predates today's server midnight.");
+         return true;
+      }
+   }
+
+   return true;
+}
+
+// Reconstruct opening equity only when no position crossed midnight.
+bool TryRecoverDailyEquityBaseline(
+   datetime dayStart,
+   datetime now,
+   double &dayStartEquity
+)
+{
+   bool hasOvernightPosition = false;
+
+   if(!CheckOvernightPositions(dayStart, now, hasOvernightPosition))
+      return false;
+
+   if(hasOvernightPosition)
+   {
+      Print("SAFETY BLOCK: Cannot reconstruct opening equity because overnight position exposure exists.");
+      return false;
+   }
+
+   if(!HistorySelect(dayStart, now))
+   {
+      Print("Historical baseline recovery failed: today's history unavailable. Error: ", GetLastError());
+      return false;
+   }
+
+   double netAccountChange = 0.0;
+   int totalDeals = HistoryDealsTotal();
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+      {
+         Print("Historical baseline recovery failed: incomplete deal history.");
+         return false;
+      }
+
+      double profit =
+         HistoryDealGetDouble(ticket, DEAL_PROFIT);
+
+      double commission =
+         HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+
+      double swap =
+         HistoryDealGetDouble(ticket, DEAL_SWAP);
+
+      double fee =
+         HistoryDealGetDouble(ticket, DEAL_FEE);
+
+      if(!MathIsValidNumber(profit) ||
+         !MathIsValidNumber(commission) ||
+         !MathIsValidNumber(swap) ||
+         !MathIsValidNumber(fee))
+      {
+         Print("Historical baseline recovery failed: invalid deal accounting value.");
+         return false;
+      }
+
+      netAccountChange += profit + commission + swap + fee;
+
+      if(!MathIsValidNumber(netAccountChange))
+      {
+         Print("Historical baseline recovery failed: invalid accumulated account changes.");
+         return false;
+      }
+   }
+
+   double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+
+   if(!MathIsValidNumber(currentBalance) || currentBalance <= 0)
+   {
+      Print("Historical baseline recovery failed: current account balance is invalid.");
+      return false;
+   }
+
+   dayStartEquity = currentBalance - netAccountChange;
+
+   if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
+   {
+      Print("Historical baseline recovery failed: reconstructed opening equity is invalid.");
+      return false;
+   }
+
+   Print(
+      "Historical daily equity recovery: balance=",
+      currentBalance,
+      " | today's net account changes=",
+      netAccountChange,
+      " | reconstructed opening equity=",
+      dayStartEquity
+   );
+
+   return true;
+}
+
 bool GetDailyEquityBaseline(double &dayStartEquity)
 {
    datetime now = TimeCurrent();
    datetime dayStart = GetServerDayStart();
+
    int secondsSinceMidnight = (int)(now - dayStart);
    string key = GetDailyEquityBaselineKey();
 
+   // Reuse the persisted baseline for this server date.
    if(GlobalVariableCheck(key))
    {
       dayStartEquity = GlobalVariableGet(key);
@@ -185,69 +448,35 @@ bool GetDailyEquityBaseline(double &dayStartEquity)
       return true;
    }
 
-   // One-time historical recovery for 10 December 2026.
-   // The account owner confirmed there were no open positions at midnight
-   // and no deposits or withdrawals today.
-   if(dayStart == D'2026.12.10 00:00')
+   // Normal path: capture equity when the EA observes the new server day.
+   bool observedDayTransition =
+      dayStart > lastObservedServerDayStart &&
+      secondsSinceMidnight >= 0 &&
+      secondsSinceMidnight <= 30;
+
+   if(observedDayTransition)
    {
-      if(!HistorySelect(dayStart, now))
-      {
-         Print("Historical baseline recovery failed: history unavailable. Error: ", GetLastError());
-         return false;
-      }
-
-      double netAccountChange = 0.0;
-      int totalDeals = HistoryDealsTotal();
-
-      for(int i = 0; i < totalDeals; i++)
-      {
-         ulong dealTicket = HistoryDealGetTicket(i);
-
-         if(dealTicket == 0)
-         {
-            Print("Historical baseline recovery failed: incomplete deal history.");
-            return false;
-         }
-
-         netAccountChange +=
-            HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
-            HistoryDealGetDouble(dealTicket, DEAL_COMMISSION) +
-            HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
-            HistoryDealGetDouble(dealTicket, DEAL_FEE);
-      }
-
-      double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-      dayStartEquity = currentBalance - netAccountChange;
-
-      Print(
-         "Historical baseline reconstruction: balance=",
-         currentBalance,
-         " | today's net changes=",
-         netAccountChange,
-         " | reconstructed opening equity=",
-         dayStartEquity
-      );
+      dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+      Print("Daily equity baseline captured from observed server-day transition.");
    }
    else
    {
-      // Normal capture when the EA observes the server-day transition.
-      if(dayStart <= lastObservedServerDayStart ||
-         secondsSinceMidnight < 0 ||
-         secondsSinceMidnight > 30)
+      // Recovery path: reconstruct the baseline from account history.
+      Print(
+         "Attempting historical daily equity recovery. Server date: ",
+         TimeToString(dayStart, TIME_DATE)
+      );
+
+      if(!TryRecoverDailyEquityBaseline(dayStart, now, dayStartEquity))
       {
-         Print(
-            "SAFETY BLOCK: No trusted equity baseline for today. ",
-            "The EA must observe the next server-day transition."
-         );
+         Print("SAFETY BLOCK: A trustworthy daily equity baseline could not be established.");
          return false;
       }
-
-      dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    }
 
    if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
    {
-      Print("SAFETY BLOCK: Current equity cannot establish a valid baseline.");
+      Print("SAFETY BLOCK: Reconstructed or captured equity baseline is invalid.");
       return false;
    }
 
@@ -258,6 +487,7 @@ bool GetDailyEquityBaseline(double &dayStartEquity)
    }
 
    GlobalVariablesFlush();
+
    lastObservedServerDayStart = dayStart;
 
    Print(
