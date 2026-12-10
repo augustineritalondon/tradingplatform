@@ -185,19 +185,65 @@ bool GetDailyEquityBaseline(double &dayStartEquity)
       return true;
    }
 
-   // Capture only if this EA observed the transition into the new server day.
-   if(dayStart <= lastObservedServerDayStart ||
-      secondsSinceMidnight < 0 ||
-      secondsSinceMidnight > 30)
+   // One-time historical recovery for 10 December 2026.
+   // The account owner confirmed there were no open positions at midnight
+   // and no deposits or withdrawals today.
+   if(dayStart == D'2026.12.10 00:00')
    {
-      Print(
-         "SAFETY BLOCK: No trusted equity baseline for today. ",
-         "The EA must observe the next server-day transition."
-      );
-      return false;
-   }
+      if(!HistorySelect(dayStart, now))
+      {
+         Print("Historical baseline recovery failed: history unavailable. Error: ", GetLastError());
+         return false;
+      }
 
-   dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+      double netAccountChange = 0.0;
+      int totalDeals = HistoryDealsTotal();
+
+      for(int i = 0; i < totalDeals; i++)
+      {
+         ulong dealTicket = HistoryDealGetTicket(i);
+
+         if(dealTicket == 0)
+         {
+            Print("Historical baseline recovery failed: incomplete deal history.");
+            return false;
+         }
+
+         netAccountChange +=
+            HistoryDealGetDouble(dealTicket, DEAL_PROFIT) +
+            HistoryDealGetDouble(dealTicket, DEAL_COMMISSION) +
+            HistoryDealGetDouble(dealTicket, DEAL_SWAP) +
+            HistoryDealGetDouble(dealTicket, DEAL_FEE);
+      }
+
+      double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+      dayStartEquity = currentBalance - netAccountChange;
+
+      Print(
+         "Historical baseline reconstruction: balance=",
+         currentBalance,
+         " | today's net changes=",
+         netAccountChange,
+         " | reconstructed opening equity=",
+         dayStartEquity
+      );
+   }
+   else
+   {
+      // Normal capture when the EA observes the server-day transition.
+      if(dayStart <= lastObservedServerDayStart ||
+         secondsSinceMidnight < 0 ||
+         secondsSinceMidnight > 30)
+      {
+         Print(
+            "SAFETY BLOCK: No trusted equity baseline for today. ",
+            "The EA must observe the next server-day transition."
+         );
+         return false;
+      }
+
+      dayStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   }
 
    if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
    {
