@@ -165,6 +165,606 @@ string GetDailyEquityBaselineKey()
 
 // Retrieve today's saved baseline, or capture it after an observed server-day transition.
 
+
+// Snapshot of a historical trade deal used for deterministic recovery.
+struct RecoveryDealRecord
+{
+   ulong ticket;
+   ulong positionId;
+   long timeMsc;
+   long dealType;
+   long entry;
+   string symbol;
+   double volume;
+   double price;
+};
+
+// Reconstructed state of one hedging position at the day boundary.
+struct RecoveryPositionState
+{
+   ulong positionId;
+   string symbol;
+   long positionType;
+   double volume;
+   double weightedOpenPrice;
+};
+
+// Sort copied deals oldest-first, using ticket as a tie-breaker.
+void SortRecoveryDealsChronologically(RecoveryDealRecord &deals[])
+{
+   int total = ArraySize(deals);
+
+   for(int i = 1; i < total; i++)
+   {
+      RecoveryDealRecord current = deals[i];
+      int j = i - 1;
+
+      while(j >= 0 &&
+            (deals[j].timeMsc > current.timeMsc ||
+             (deals[j].timeMsc == current.timeMsc &&
+              deals[j].ticket > current.ticket)))
+      {
+         deals[j + 1] = deals[j];
+         j--;
+      }
+
+      deals[j + 1] = current;
+   }
+}
+
+
+// Find a reconstructed position by its MT5 position identifier.
+int FindRecoveryPositionState(
+   RecoveryPositionState &states[],
+   ulong positionId
+)
+{
+   for(int i = 0; i < ArraySize(states); i++)
+   {
+      if(states[i].positionId == positionId)
+         return i;
+   }
+
+   return -1;
+}
+
+// Apply one chronological deal to the position state.
+bool ApplyRecoveryDealToPositionStates(
+   RecoveryPositionState &states[],
+   RecoveryDealRecord &deal
+)
+{
+   if(deal.positionId == 0 ||
+      deal.volume <= 0.0 ||
+      deal.price <= 0.0 ||
+      !MathIsValidNumber(deal.volume) ||
+      !MathIsValidNumber(deal.price))
+      return false;
+
+   // Reversals require separate accounting and are rejected safely.
+   if(deal.entry == DEAL_ENTRY_INOUT)
+   {
+      Print("Historical recovery blocked: position reversal found. Position: ", deal.positionId);
+      return false;
+   }
+
+   int index = FindRecoveryPositionState(states, deal.positionId);
+
+   // Opening or increasing a position.
+   if(deal.entry == DEAL_ENTRY_IN)
+   {
+      if(deal.dealType != DEAL_TYPE_BUY &&
+         deal.dealType != DEAL_TYPE_SELL)
+         return false;
+
+      long incomingType =
+         (deal.dealType == DEAL_TYPE_BUY) ?
+         POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+
+      if(index < 0)
+      {
+         int oldSize = ArraySize(states);
+
+         if(ArrayResize(states, oldSize + 1) != oldSize + 1)
+            return false;
+
+         index = oldSize;
+         states[index].positionId = deal.positionId;
+         states[index].symbol = deal.symbol;
+         states[index].positionType = incomingType;
+         states[index].volume = 0.0;
+         states[index].weightedOpenPrice = 0.0;
+      }
+
+      if(states[index].symbol != deal.symbol ||
+         states[index].positionType != incomingType)
+      {
+         Print("Historical recovery blocked: inconsistent position direction or symbol. Position: ", deal.positionId);
+         return false;
+      }
+
+      double newVolume = states[index].volume + deal.volume;
+
+      if(newVolume <= 0.0 || !MathIsValidNumber(newVolume))
+         return false;
+
+      states[index].weightedOpenPrice =
+         ((states[index].weightedOpenPrice * states[index].volume) +
+          (deal.price * deal.volume)) / newVolume;
+
+      states[index].volume = newVolume;
+
+      return MathIsValidNumber(states[index].weightedOpenPrice);
+   }
+
+   // Closing or partially closing a position.
+   if(deal.entry == DEAL_ENTRY_OUT ||
+      deal.entry == DEAL_ENTRY_OUT_BY)
+   {
+      if(index < 0 || states[index].volume <= 0.0)
+      {
+         Print("Historical recovery blocked: closing deal has no matching open position. Position: ", deal.positionId);
+         return false;
+      }
+
+      if(states[index].symbol != deal.symbol)
+         return false;
+
+      long closingType =
+         (states[index].positionType == POSITION_TYPE_BUY) ?
+         DEAL_TYPE_SELL : DEAL_TYPE_BUY;
+
+      if(deal.dealType != closingType)
+      {
+         Print("Historical recovery blocked: closing deal direction is inconsistent. Position: ", deal.positionId);
+         return false;
+      }
+
+      double remaining = states[index].volume - deal.volume;
+      double tolerance = 0.00000001;
+
+      if(remaining < -tolerance)
+      {
+         Print("Historical recovery blocked: closing volume exceeds reconstructed position volume. Position: ", deal.positionId);
+         return false;
+      }
+
+      states[index].volume =
+         (MathAbs(remaining) <= tolerance) ? 0.0 : remaining;
+
+      if(states[index].volume == 0.0)
+         states[index].weightedOpenPrice = 0.0;
+
+      return true;
+   }
+
+   Print("Historical recovery blocked: unsupported deal entry type. Position: ", deal.positionId);
+   return false;
+}
+
+
+// Reconstruct all positions immediately before the server-day boundary.
+// The caller must reselect its required history after this function returns.
+bool BuildRecoveryPositionsAtDayStart(
+   datetime dayStart,
+   datetime now,
+   RecoveryPositionState &states[]
+)
+{
+   ArrayResize(states, 0);
+
+   if(dayStart <= 0 || now < dayStart)
+   {
+      Print("Historical recovery blocked: invalid recovery time range.");
+      return false;
+   }
+
+   if(!HistorySelect(0, now))
+   {
+      Print("Historical recovery blocked: unable to load complete available deal history. Error: ", GetLastError());
+      return false;
+   }
+
+   RecoveryDealRecord deals[];
+   int totalDeals = HistoryDealsTotal();
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+      {
+         Print("Historical recovery blocked: unable to read a deal ticket.");
+         return false;
+      }
+
+      long dealType = HistoryDealGetInteger(ticket, DEAL_TYPE);
+
+      // Ignore balance, credit, commission-only and other non-trading deals.
+      if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL)
+         continue;
+
+      long timeMsc = HistoryDealGetInteger(ticket, DEAL_TIME_MSC);
+
+      if(timeMsc <= 0)
+      {
+         Print("Historical recovery blocked: trading deal has no valid millisecond timestamp. Ticket: ", ticket);
+         return false;
+      }
+
+      // Only deals strictly before midnight determine the opening position state.
+      if(timeMsc >= (long)dayStart * 1000)
+         continue;
+
+      ulong positionId =
+         (ulong)HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+
+      long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+      double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+      string symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+
+      if(positionId == 0 || symbol == "" ||
+         volume <= 0.0 || price <= 0.0 ||
+         !MathIsValidNumber(volume) ||
+         !MathIsValidNumber(price))
+      {
+         Print("Historical recovery blocked: invalid trading deal data. Ticket: ", ticket);
+         return false;
+      }
+
+      int oldSize = ArraySize(deals);
+
+      if(ArrayResize(deals, oldSize + 1) != oldSize + 1)
+      {
+         Print("Historical recovery blocked: deal-history allocation failed.");
+         return false;
+      }
+
+      deals[oldSize].ticket = ticket;
+      deals[oldSize].positionId = positionId;
+      deals[oldSize].timeMsc = timeMsc;
+      deals[oldSize].dealType = dealType;
+      deals[oldSize].entry = entry;
+      deals[oldSize].symbol = symbol;
+      deals[oldSize].volume = volume;
+      deals[oldSize].price = price;
+   }
+
+   SortRecoveryDealsChronologically(deals);
+
+   for(int i = 0; i < ArraySize(deals); i++)
+   {
+      if(!ApplyRecoveryDealToPositionStates(states, deals[i]))
+      {
+         Print("Historical recovery blocked: could not reconstruct position history. Position: ", deals[i].positionId);
+         return false;
+      }
+   }
+
+   Print(
+      "Historical position reconstruction completed. Deals before midnight: ",
+      ArraySize(deals),
+      " | Position IDs reconstructed: ",
+      ArraySize(states)
+   );
+
+   return true;
+}
+
+
+// Retrieve a trustworthy quote immediately before the server-day boundary.
+bool GetRecoveryBoundaryQuote(
+   string symbol,
+   datetime dayStart,
+   MqlTick &boundaryTick
+)
+{
+   if(!SymbolSelect(symbol, true))
+      return false;
+
+   MqlTick ticks[];
+
+   ulong boundaryMsc = (ulong)dayStart * 1000;
+   ulong fromMsc = boundaryMsc - 60000;
+
+   ResetLastError();
+
+   int copied = CopyTicksRange(
+      symbol,
+      ticks,
+      COPY_TICKS_INFO,
+      fromMsc,
+      boundaryMsc
+   );
+
+   if(copied <= 0)
+   {
+      Print("Historical recovery blocked: no boundary ticks for ", symbol,
+            ". Error: ", GetLastError());
+      return false;
+   }
+
+   // Select the newest valid tick at or before midnight.
+   bool found = false;
+
+   for(int i = copied - 1; i >= 0; i--)
+   {
+      if(ticks[i].time_msc <= 0 ||
+         (ulong)ticks[i].time_msc > boundaryMsc)
+         continue;
+
+      if(ticks[i].bid <= 0.0 ||
+         ticks[i].ask <= 0.0 ||
+         !MathIsValidNumber(ticks[i].bid) ||
+         !MathIsValidNumber(ticks[i].ask))
+         continue;
+
+      boundaryTick = ticks[i];
+      found = true;
+      break;
+   }
+
+   if(!found)
+   {
+      Print("Historical recovery blocked: no valid bid/ask quote at the boundary for ", symbol);
+      return false;
+   }
+
+   long quoteAgeMsc = (long)boundaryMsc - boundaryTick.time_msc;
+
+   if(quoteAgeMsc < 0 || quoteAgeMsc > 60000)
+   {
+      Print("Historical recovery blocked: boundary quote is stale for ", symbol,
+            ". Age in milliseconds: ", quoteAgeMsc);
+      return false;
+   }
+
+   return true;
+}
+
+// Calculate the price-based floating P/L of one reconstructed position.
+bool CalculateRecoveryPositionFloatingProfit(
+   RecoveryPositionState &position,
+   datetime dayStart,
+   double &floatingProfit
+)
+{
+   floatingProfit = 0.0;
+
+   if(position.volume <= 0.0)
+      return true;
+
+   if(position.positionType != POSITION_TYPE_BUY &&
+      position.positionType != POSITION_TYPE_SELL)
+      return false;
+
+   if(!MathIsValidNumber(position.volume) ||
+      !MathIsValidNumber(position.weightedOpenPrice) ||
+      position.weightedOpenPrice <= 0.0)
+      return false;
+
+   // Do not use current conversion rates to estimate historical P/L.
+   string profitCurrency =
+      SymbolInfoString(position.symbol, SYMBOL_CURRENCY_PROFIT);
+
+   string accountCurrency =
+      AccountInfoString(ACCOUNT_CURRENCY);
+
+   if(profitCurrency == "" ||
+      accountCurrency == "" ||
+      profitCurrency != accountCurrency)
+   {
+      Print("Historical recovery blocked: profit currency differs from account currency for ",
+            position.symbol,
+            ". Profit currency: ", profitCurrency,
+            " | Account currency: ", accountCurrency);
+      return false;
+   }
+
+   if(!IsRecoverySwapTreatmentVerified(position.symbol))
+      return false;
+
+   MqlTick boundaryTick;
+
+   if(!GetRecoveryBoundaryQuote(
+      position.symbol,
+      dayStart,
+      boundaryTick
+   ))
+      return false;
+
+   ENUM_ORDER_TYPE orderType =
+      (position.positionType == POSITION_TYPE_BUY) ?
+      ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+
+   // A long position closes at Bid; a short position closes at Ask.
+   double closePrice =
+      (position.positionType == POSITION_TYPE_BUY) ?
+      boundaryTick.bid : boundaryTick.ask;
+
+   ResetLastError();
+
+   if(!OrderCalcProfit(
+      orderType,
+      position.symbol,
+      position.volume,
+      position.weightedOpenPrice,
+      closePrice,
+      floatingProfit
+   ))
+   {
+      Print("Historical recovery blocked: OrderCalcProfit failed for ",
+            position.symbol,
+            ". Error: ", GetLastError());
+      return false;
+   }
+
+   if(!MathIsValidNumber(floatingProfit))
+   {
+      Print("Historical recovery blocked: calculated floating P/L is invalid for ",
+            position.symbol);
+      return false;
+   }
+
+   Print(
+      "Reconstructed overnight position: ",
+      position.symbol,
+      " | Position ID: ", position.positionId,
+      " | Volume: ", position.volume,
+      " | Entry: ", position.weightedOpenPrice,
+      " | Boundary close price: ", closePrice,
+      " | Floating P/L: ", floatingProfit
+   );
+
+   return true;
+}
+
+
+// Validate reconstructed deal history against MT5's actual open positions.
+bool ValidateRecoveryHistoryAgainstCurrentPositions(datetime now)
+{
+   if(!HistorySelect(0, now))
+   {
+      Print("Historical recovery blocked: unable to load history for position validation.");
+      return false;
+   }
+
+   RecoveryDealRecord deals[];
+   RecoveryPositionState states[];
+
+   int totalDeals = HistoryDealsTotal();
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+
+      if(ticket == 0)
+         return false;
+
+      long dealType = HistoryDealGetInteger(ticket, DEAL_TYPE);
+
+      if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL)
+         continue;
+
+      long timeMsc = HistoryDealGetInteger(ticket, DEAL_TIME_MSC);
+
+      if(timeMsc <= 0 || timeMsc > (long)now * 1000)
+         return false;
+
+      ulong positionId =
+         (ulong)HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+
+      double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+      double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+      string symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+
+      if(positionId == 0 || symbol == "" ||
+         volume <= 0.0 || price <= 0.0 ||
+         !MathIsValidNumber(volume) ||
+         !MathIsValidNumber(price))
+         return false;
+
+      int oldSize = ArraySize(deals);
+
+      if(ArrayResize(deals, oldSize + 1) != oldSize + 1)
+         return false;
+
+      deals[oldSize].ticket = ticket;
+      deals[oldSize].positionId = positionId;
+      deals[oldSize].timeMsc = timeMsc;
+      deals[oldSize].dealType = dealType;
+      deals[oldSize].entry =
+         HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      deals[oldSize].symbol = symbol;
+      deals[oldSize].volume = volume;
+      deals[oldSize].price = price;
+   }
+
+   SortRecoveryDealsChronologically(deals);
+
+   for(int i = 0; i < ArraySize(deals); i++)
+   {
+      if(!ApplyRecoveryDealToPositionStates(states, deals[i]))
+      {
+         Print("Historical recovery blocked: full-history position replay failed.");
+         return false;
+      }
+   }
+
+   int matchedPositions = 0;
+
+   for(int i = 0; i < ArraySize(states); i++)
+   {
+      if(states[i].volume <= 0.0)
+         continue;
+
+      bool matched = false;
+
+      for(int j = 0; j < PositionsTotal(); j++)
+      {
+         ulong positionTicket = PositionGetTicket(j);
+
+         if(positionTicket == 0)
+            return false;
+
+         ulong actualId =
+            (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+
+         if(actualId != states[i].positionId)
+            continue;
+
+         string actualSymbol =
+            PositionGetString(POSITION_SYMBOL);
+
+         long actualType =
+            PositionGetInteger(POSITION_TYPE);
+
+         double actualVolume =
+            PositionGetDouble(POSITION_VOLUME);
+
+         double actualOpenPrice =
+            PositionGetDouble(POSITION_PRICE_OPEN);
+
+         double volumeStep = SymbolInfoDouble(actualSymbol, SYMBOL_VOLUME_STEP);
+         double tickSize = SymbolInfoDouble(actualSymbol, SYMBOL_TRADE_TICK_SIZE);
+
+         if(actualSymbol != states[i].symbol ||
+            actualType != states[i].positionType ||
+            volumeStep <= 0.0 || tickSize <= 0.0 ||
+            MathAbs(actualVolume - states[i].volume) > volumeStep * 0.51 ||
+            MathAbs(actualOpenPrice - states[i].weightedOpenPrice) > tickSize * 1.51)
+         {
+            Print("Historical recovery blocked: reconstructed position differs from MT5 position. Position: ",
+                  states[i].positionId);
+            return false;
+         }
+
+         matched = true;
+         matchedPositions++;
+         break;
+      }
+
+      if(!matched)
+      {
+         Print("Historical recovery blocked: reconstructed open position is missing from MT5. Position: ",
+               states[i].positionId);
+         return false;
+      }
+   }
+
+   if(matchedPositions != PositionsTotal())
+   {
+      Print("Historical recovery blocked: MT5 has open positions not represented in reconstructed history.");
+      return false;
+   }
+
+   Print("Historical recovery position validation passed. Matched positions: ",
+         matchedPositions);
+
+   return true;
+}
+
 // Add a position ID to an array only if it is not already present.
 bool AddUniqueRecoveryPositionId(ulong &ids[], ulong positionId)
 {
@@ -198,6 +798,60 @@ bool RecoveryPositionIdExists(ulong &ids[], ulong positionId)
    return false;
 }
 
+
+// Verify that overnight swap cannot change the reconstructed equity.
+bool IsRecoverySwapTreatmentVerified(string symbol)
+{
+   if(!SymbolSelect(symbol, true))
+   {
+      Print("Historical recovery blocked: unable to select symbol ", symbol);
+      return false;
+   }
+
+   long swapMode = -1;
+   double swapLong = 0.0;
+   double swapShort = 0.0;
+
+   if(!SymbolInfoInteger(symbol, SYMBOL_SWAP_MODE, swapMode) ||
+      !SymbolInfoDouble(symbol, SYMBOL_SWAP_LONG, swapLong) ||
+      !SymbolInfoDouble(symbol, SYMBOL_SWAP_SHORT, swapShort))
+   {
+      Print("Historical recovery blocked: unable to read swap specification for ", symbol);
+      return false;
+   }
+
+   bool swapsDisabled =
+      swapMode == SYMBOL_SWAP_MODE_DISABLED;
+
+   bool zeroPointSwaps =
+      swapMode == SYMBOL_SWAP_MODE_POINTS &&
+      MathAbs(swapLong) <= 0.0000000001 &&
+      MathAbs(swapShort) <= 0.0000000001;
+
+   if(!swapsDisabled && !zeroPointSwaps)
+   {
+      Print(
+         "Historical recovery blocked: swap treatment is not verified for ",
+         symbol,
+         " | Mode: ", swapMode,
+         " | Long: ", swapLong,
+         " | Short: ", swapShort
+      );
+      return false;
+   }
+
+   Print(
+      "Overnight swap verified: ", symbol,
+      " | Mode: ", swapMode,
+      " | Long: ", swapLong,
+      " | Short: ", swapShort
+   );
+
+   return true;
+}
+
+
+// Verify swap treatment for every symbol found in a position's history.
 // Detect positions that crossed server midnight.
 bool CheckOvernightPositions(
    datetime dayStart,
@@ -331,20 +985,80 @@ bool CheckOvernightPositions(
 }
 
 // Reconstruct opening equity only when no position crossed midnight.
+bool CalculateOvernightFloatingProfitAtDayStart(
+   datetime dayStart,
+   datetime now,
+   double &totalFloatingProfit
+)
+{
+   totalFloatingProfit = 0.0;
+
+   RecoveryPositionState states[];
+
+   if(!BuildRecoveryPositionsAtDayStart(dayStart, now, states))
+      return false;
+
+   if(!ValidateRecoveryHistoryAgainstCurrentPositions(now))
+      return false;
+
+   int overnightPositions = 0;
+
+   for(int i = 0; i < ArraySize(states); i++)
+   {
+      if(states[i].volume <= 0.0)
+         continue;
+
+      double positionFloatingProfit = 0.0;
+
+      if(!CalculateRecoveryPositionFloatingProfit(
+         states[i],
+         dayStart,
+         positionFloatingProfit
+      ))
+      {
+         Print(
+            "Historical recovery blocked: unable to calculate midnight floating P/L. Position: ",
+            states[i].positionId
+         );
+         return false;
+      }
+
+      totalFloatingProfit += positionFloatingProfit;
+
+      if(!MathIsValidNumber(totalFloatingProfit))
+      {
+         Print("Historical recovery blocked: accumulated overnight floating P/L is invalid.");
+         return false;
+      }
+
+      overnightPositions++;
+   }
+
+   Print(
+      "Overnight position reconstruction completed. Positions at midnight: ",
+      overnightPositions,
+      " | Total midnight floating P/L: ",
+      totalFloatingProfit
+   );
+
+   return true;
+}
+
 bool TryRecoverDailyEquityBaseline(
    datetime dayStart,
    datetime now,
    double &dayStartEquity
 )
 {
-   bool hasOvernightPosition = false;
+   double overnightFloatingProfit = 0.0;
 
-   if(!CheckOvernightPositions(dayStart, now, hasOvernightPosition))
-      return false;
-
-   if(hasOvernightPosition)
+   if(!CalculateOvernightFloatingProfitAtDayStart(
+      dayStart,
+      now,
+      overnightFloatingProfit
+   ))
    {
-      Print("SAFETY BLOCK: Cannot reconstruct opening equity because overnight position exposure exists.");
+      Print("SAFETY BLOCK: Overnight floating P/L could not be reconstructed and validated.");
       return false;
    }
 
@@ -367,17 +1081,10 @@ bool TryRecoverDailyEquityBaseline(
          return false;
       }
 
-      double profit =
-         HistoryDealGetDouble(ticket, DEAL_PROFIT);
-
-      double commission =
-         HistoryDealGetDouble(ticket, DEAL_COMMISSION);
-
-      double swap =
-         HistoryDealGetDouble(ticket, DEAL_SWAP);
-
-      double fee =
-         HistoryDealGetDouble(ticket, DEAL_FEE);
+      double profit = HistoryDealGetDouble(ticket, DEAL_PROFIT);
+      double commission = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      double swap = HistoryDealGetDouble(ticket, DEAL_SWAP);
+      double fee = HistoryDealGetDouble(ticket, DEAL_FEE);
 
       if(!MathIsValidNumber(profit) ||
          !MathIsValidNumber(commission) ||
@@ -399,15 +1106,16 @@ bool TryRecoverDailyEquityBaseline(
 
    double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
 
-   if(!MathIsValidNumber(currentBalance) || currentBalance <= 0)
+   if(!MathIsValidNumber(currentBalance) || currentBalance <= 0.0)
    {
       Print("Historical baseline recovery failed: current account balance is invalid.");
       return false;
    }
 
-   dayStartEquity = currentBalance - netAccountChange;
+   dayStartEquity =
+      currentBalance - netAccountChange + overnightFloatingProfit;
 
-   if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0)
+   if(!MathIsValidNumber(dayStartEquity) || dayStartEquity <= 0.0)
    {
       Print("Historical baseline recovery failed: reconstructed opening equity is invalid.");
       return false;
@@ -418,6 +1126,8 @@ bool TryRecoverDailyEquityBaseline(
       currentBalance,
       " | today's net account changes=",
       netAccountChange,
+      " | midnight floating P/L=",
+      overnightFloatingProfit,
       " | reconstructed opening equity=",
       dayStartEquity
    );
@@ -1331,6 +2041,17 @@ int OnInit()
    Print("Account mode value: ", (int)accountMode);
    Print("Account server: ", AccountInfoString(ACCOUNT_SERVER));
    Print("Account company: ", AccountInfoString(ACCOUNT_COMPANY));
+   long swapMode = SymbolInfoInteger(_Symbol, SYMBOL_SWAP_MODE);
+   double swapLong = SymbolInfoDouble(_Symbol, SYMBOL_SWAP_LONG);
+   double swapShort = SymbolInfoDouble(_Symbol, SYMBOL_SWAP_SHORT);
+
+   Print(
+      "SYMBOL SWAP SPECIFICATION | Symbol: ", _Symbol,
+      " | Mode: ", EnumToString((ENUM_SYMBOL_SWAP_MODE)swapMode),
+      " | Long: ", swapLong,
+      " | Short: ", swapShort
+   );
+
 
    if(accountMode != ACCOUNT_TRADE_MODE_DEMO)
    {
