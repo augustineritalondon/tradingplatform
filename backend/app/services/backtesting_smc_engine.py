@@ -12,9 +12,11 @@ class IncrementalSMC:
         self.active_equal_level_indices = []
         self.order_blocks = []
         self.fair_value_gaps = []
+        self.active_fvg_indices = []
         self.current_structure = 'UNKNOWN'
         self.broken_highs = set()
         self.broken_lows = set()
+        self.active_swing_indices = []
 
     def update(self, candle):
         self.candles.append(candle)
@@ -49,8 +51,19 @@ class IncrementalSMC:
                     "fill_index": None,
                 })
 
-        for gap in self.fair_value_gaps:
+        if current_index >= 2 and len(self.fair_value_gaps) > (
+            getattr(self, "_previous_fvg_count", 0)
+        ):
+            self.active_fvg_indices.append(len(self.fair_value_gaps) - 1)
+
+        self._previous_fvg_count = len(self.fair_value_gaps)
+
+        active_write = 0
+        for gap_index in self.active_fvg_indices:
+            gap = self.fair_value_gaps[gap_index]
             if current_index <= gap["formation_index"]:
+                self.active_fvg_indices[active_write] = gap_index
+                active_write += 1
                 continue
 
             overlaps = (
@@ -71,6 +84,12 @@ class IncrementalSMC:
                 if fully_filled:
                     gap["filled"] = True
                     gap["fill_index"] = current_index
+
+            if not gap["filled"]:
+                self.active_fvg_indices[active_write] = gap_index
+                active_write += 1
+
+        del self.active_fvg_indices[active_write:]
 
         pivot_index = current_index - self.right_bars
 
@@ -94,6 +113,7 @@ class IncrementalSMC:
                 "price": pivot["high"],
                 "confirmation_index": current_index,
             })
+            self.active_swing_indices.append(len(self.swings) - 1)
 
         if all(pivot["low"] < item["low"] for item in neighbours):
             self.swings.append({
@@ -103,6 +123,7 @@ class IncrementalSMC:
                 "price": pivot["low"],
                 "confirmation_index": current_index,
             })
+            self.active_swing_indices.append(len(self.swings) - 1)
 
         # Equal levels become available only when the newer swing is confirmed.
         newly_confirmed = [
@@ -231,7 +252,42 @@ class IncrementalSMC:
         # Only swings confirmed before this candle can be broken.
         close_price = float(candle["close"])
 
-        for swing in self.swings:
+        crossed_highs = [
+            swing for swing in self.swings
+            if swing["type"] == "HIGH"
+            and swing["index"] not in self.broken_highs
+            and current_index > swing["confirmation_index"]
+            and close_price > swing["price"]
+        ]
+        crossed_lows = [
+            swing for swing in self.swings
+            if swing["type"] == "LOW"
+            and swing["index"] not in self.broken_lows
+            and current_index > swing["confirmation_index"]
+            and close_price < swing["price"]
+        ]
+
+        latest_high_index = max(
+            (swing["index"] for swing in crossed_highs),
+            default=None,
+        )
+        latest_low_index = max(
+            (swing["index"] for swing in crossed_lows),
+            default=None,
+        )
+
+        self.broken_highs.update(
+            swing["index"] for swing in crossed_highs
+            if swing["index"] != latest_high_index
+        )
+        self.broken_lows.update(
+            swing["index"] for swing in crossed_lows
+            if swing["index"] != latest_low_index
+        )
+
+        active_write = 0
+        for swing_position in self.active_swing_indices:
+            swing = self.swings[swing_position]
             swing_index = swing["index"]
             confirmation_index = swing["confirmation_index"]
 
@@ -240,6 +296,7 @@ class IncrementalSMC:
 
             if (
                 swing["type"] == "HIGH"
+                and swing_index == latest_high_index
                 and swing_index not in self.broken_highs
                 and close_price > swing["price"]
             ):
@@ -285,6 +342,7 @@ class IncrementalSMC:
 
             elif (
                 swing["type"] == "LOW"
+                and swing_index == latest_low_index
                 and swing_index not in self.broken_lows
                 and close_price < swing["price"]
             ):
@@ -327,6 +385,12 @@ class IncrementalSMC:
                             "invalidation_index": None,
                         })
                         break
+
+            if swing_index not in self.broken_highs and swing_index not in self.broken_lows:
+                self.active_swing_indices[active_write] = swing_position
+                active_write += 1
+
+        del self.active_swing_indices[active_write:]
 
     def snapshot(self):
         confirmed_highs = [

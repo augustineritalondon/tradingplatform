@@ -87,10 +87,25 @@ def adapt_smc_snapshot(
         for fvg in snapshot.get("fair_value_gaps", [])
     ]
 
+    swings = [
+        {
+            "index": swing["index"],
+            "timestamp": swing.get("timestamp"),
+            "swing_high": (
+                float(swing["price"]) if swing["type"] == "HIGH" else None
+            ),
+            "swing_low": (
+                float(swing["price"]) if swing["type"] == "LOW" else None
+            ),
+        }
+        for swing in snapshot.get("swings", [])
+    ]
+
     return {
         "success": True,
         "candles_analyzed": len(candles),
         "latest_candle": current_candle,
+        "swings": swings,
         "market_structure": {
             "current_structure": snapshot.get("current_structure", "UNKNOWN"),
             "events": structure_events,

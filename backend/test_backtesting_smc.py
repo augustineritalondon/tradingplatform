@@ -513,3 +513,127 @@ def test_incremental_order_block_maps_through_adapter():
     assert block["zone_low"] == 4
     assert block["invalidated"] is False
     assert block["mitigated"] is False
+
+
+
+def test_one_candle_breaks_only_the_most_recent_eligible_swing_high():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    engine.candles = [
+        {"timestamp": str(i), "open": 5, "high": 10,
+         "low": 0, "close": 5}
+        for i in range(5)
+    ]
+    engine.swings = [
+        {"type": "HIGH", "index": 0, "timestamp": "0",
+         "price": 8, "confirmation_index": 1},
+        {"type": "HIGH", "index": 2, "timestamp": "2",
+         "price": 9, "confirmation_index": 3},
+    ]
+
+    engine.update({
+        "timestamp": "5", "open": 5, "high": 11,
+        "low": 1, "close": 10,
+    })
+
+    events = engine.snapshot()["structure_events"]
+
+    assert len(events) == 1
+    assert events[0]["direction"] == "BULLISH"
+    assert events[0]["swing_index"] == 2
+    assert events[0]["broken_level"] == 9
+
+
+def test_one_candle_breaks_only_the_most_recent_eligible_swing_low():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    engine.candles = [
+        {"timestamp": str(i), "open": 5, "high": 10,
+         "low": 0, "close": 5}
+        for i in range(5)
+    ]
+    engine.swings = [
+        {"type": "LOW", "index": 0, "timestamp": "0",
+         "price": 2, "confirmation_index": 1},
+        {"type": "LOW", "index": 2, "timestamp": "2",
+         "price": 1, "confirmation_index": 3},
+    ]
+
+    engine.update({
+        "timestamp": "5", "open": 5, "high": 9,
+        "low": 0, "close": 0.5,
+    })
+
+    events = engine.snapshot()["structure_events"]
+
+    assert len(events) == 1
+    assert events[0]["direction"] == "BEARISH"
+    assert events[0]["swing_index"] == 2
+    assert events[0]["broken_level"] == 1
+
+
+def test_one_candle_breaks_only_the_most_recent_eligible_swing_low():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    engine.candles = [
+        {"timestamp": str(i), "open": 5, "high": 10,
+         "low": 0, "close": 5}
+        for i in range(5)
+    ]
+    engine.swings = [
+        {"type": "LOW", "index": 0, "timestamp": "0",
+         "price": 2, "confirmation_index": 1},
+        {"type": "LOW", "index": 2, "timestamp": "2",
+         "price": 1, "confirmation_index": 3},
+    ]
+
+    engine.update({
+        "timestamp": "5", "open": 5, "high": 9,
+        "low": 0, "close": 0.5,
+    })
+
+    events = engine.snapshot()["structure_events"]
+
+    assert len(events) == 1
+    assert events[0]["direction"] == "BEARISH"
+    assert events[0]["swing_index"] == 2
+    assert events[0]["broken_level"] == 1
+
+
+
+def test_smc_adapter_maps_confirmed_swings_for_stop_loss():
+    from app.services.backtesting_smc_adapter import adapt_smc_snapshot
+
+    snapshot = {
+        "swings": [
+            {
+                "type": "HIGH",
+                "index": 4,
+                "timestamp": "2026-12-10 10:00:00",
+                "price": 15.5,
+            },
+            {
+                "type": "LOW",
+                "index": 7,
+                "timestamp": "2026-12-10 10:15:00",
+                "price": 12.5,
+            },
+        ]
+    }
+
+    result = adapt_smc_snapshot(snapshot, [{"close": 14}])
+
+    assert result["swings"] == [
+        {
+            "index": 4,
+            "timestamp": "2026-12-10 10:00:00",
+            "swing_high": 15.5,
+            "swing_low": None,
+        },
+        {
+            "index": 7,
+            "timestamp": "2026-12-10 10:15:00",
+            "swing_high": None,
+            "swing_low": 12.5,
+        },
+    ]
