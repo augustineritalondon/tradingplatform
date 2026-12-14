@@ -25,10 +25,33 @@ class MultiTimeframeReplayClock:
         self.cursors = {}
         self.latest_closed = {}
         self.last_decision_time: datetime | None = None
+        self._expected_aware: bool | None = None
 
         for timeframe, candles in timeframe_data.items():
             if timeframe not in TIMEFRAME_MINUTES:
                 raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+            seen_timestamps: set[datetime] = set()
+            for candle in candles:
+                ts = candle.get("timestamp")
+                if not isinstance(ts, datetime):
+                    raise ValueError(
+                        f"Candle timestamp for {timeframe} must be a datetime"
+                    )
+
+                is_aware = ts.tzinfo is not None and ts.utcoffset() is not None
+                if self._expected_aware is None:
+                    self._expected_aware = is_aware
+                elif is_aware != self._expected_aware:
+                    raise ValueError(
+                        "All candle timestamps must use consistent timezone awareness"
+                    )
+
+                if ts in seen_timestamps:
+                    raise ValueError(
+                        f"Duplicate candle timestamp for {timeframe}: {ts.isoformat()}"
+                    )
+                seen_timestamps.add(ts)
 
             ordered = sorted(candles, key=lambda candle: candle["timestamp"])
             self.timeframe_data[timeframe] = ordered
@@ -36,6 +59,18 @@ class MultiTimeframeReplayClock:
             self.latest_closed[timeframe] = None
 
     def advance(self, decision_time: datetime) -> dict[str, Any]:
+        if not isinstance(decision_time, datetime):
+            raise ValueError("decision_time must be a datetime")
+
+        is_aware = (
+            decision_time.tzinfo is not None
+            and decision_time.utcoffset() is not None
+        )
+        if self._expected_aware is not None and is_aware != self._expected_aware:
+            raise ValueError(
+                "decision_time timezone awareness must match candle timestamps"
+            )
+
         if (
             self.last_decision_time is not None
             and decision_time < self.last_decision_time

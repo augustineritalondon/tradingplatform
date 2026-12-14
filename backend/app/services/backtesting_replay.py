@@ -27,9 +27,9 @@ class BacktestingReplay:
         required_timeframes = ("M1", "M5", "M15", "H1", "H4")
         strategy_result = None
 
-        has_new_candles = any(newly_closed.values())
+        has_new_m1_candle = bool(newly_closed.get("M1"))
 
-        if has_new_candles and all(
+        if has_new_m1_candle and all(
             smc_snapshots.get(tf) is not None
             and indicator_snapshots.get(tf) is not None
             for tf in required_timeframes

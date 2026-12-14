@@ -74,3 +74,44 @@ def test_clock_duplicate_decision_time_is_idempotent():
 
     assert len(first["newly_closed"]["M1"]) == 1
     assert second["newly_closed"]["M1"] == []
+
+
+def test_clock_rejects_duplicate_candle_timestamps():
+    import pytest
+
+    with pytest.raises(ValueError, match="Duplicate candle timestamp"):
+        MultiTimeframeReplayClock({
+            "M1": [
+                candle("2026-12-01T10:00:00"),
+                candle("2026-12-01T10:00:00"),
+            ],
+        })
+
+
+def test_clock_rejects_invalid_timestamp_types_and_mismatched_timezones():
+    from datetime import timezone
+    import pytest
+
+    with pytest.raises(ValueError, match="must be a datetime"):
+        MultiTimeframeReplayClock({
+            "M1": [{"timestamp": "2026-12-01T10:00:00"}],
+        })
+
+    with pytest.raises(ValueError, match="consistent timezone awareness"):
+        MultiTimeframeReplayClock({
+            "M1": [candle("2026-12-01T10:00:00")],
+            "M5": [{
+                **candle("2026-12-01T10:00:00"),
+                "timestamp": datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+            }],
+        })
+
+    clock = MultiTimeframeReplayClock({
+        "M1": [candle("2026-12-01T10:00:00")],
+    })
+
+    with pytest.raises(ValueError, match="must be a datetime"):
+        clock.advance("2026-12-01T10:01:00")
+
+    with pytest.raises(ValueError, match="timezone awareness must match"):
+        clock.advance(datetime(2026, 12, 1, 10, 1, tzinfo=timezone.utc))

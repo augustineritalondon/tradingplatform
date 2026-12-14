@@ -572,35 +572,6 @@ def test_one_candle_breaks_only_the_most_recent_eligible_swing_low():
     assert events[0]["broken_level"] == 1
 
 
-def test_one_candle_breaks_only_the_most_recent_eligible_swing_low():
-    engine = IncrementalSMC(left_bars=2, right_bars=2)
-
-    engine.candles = [
-        {"timestamp": str(i), "open": 5, "high": 10,
-         "low": 0, "close": 5}
-        for i in range(5)
-    ]
-    engine.swings = [
-        {"type": "LOW", "index": 0, "timestamp": "0",
-         "price": 2, "confirmation_index": 1},
-        {"type": "LOW", "index": 2, "timestamp": "2",
-         "price": 1, "confirmation_index": 3},
-    ]
-
-    engine.update({
-        "timestamp": "5", "open": 5, "high": 9,
-        "low": 0, "close": 0.5,
-    })
-
-    events = engine.snapshot()["structure_events"]
-
-    assert len(events) == 1
-    assert events[0]["direction"] == "BEARISH"
-    assert events[0]["swing_index"] == 2
-    assert events[0]["broken_level"] == 1
-
-
-
 def test_smc_adapter_maps_confirmed_swings_for_stop_loss():
     from app.services.backtesting_smc_adapter import adapt_smc_snapshot
 
