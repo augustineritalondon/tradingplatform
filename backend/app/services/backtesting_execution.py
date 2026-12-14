@@ -15,6 +15,10 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import math
 from typing import Any
 
+from app.services.backtesting_account import (
+    BacktestAccountConfig,
+    BacktestingAccountSimulator,
+)
 from app.services.backtesting_strategy import (
     BacktestExecutionConfig,
     BacktestingStrategy,
@@ -136,9 +140,31 @@ def _validate_trade_parameters(
 class BacktestingExecutionSimulator:
     """Deterministic historical trade execution simulator."""
 
-    def __init__(self, config: BacktestExecutionConfig) -> None:
+    def __init__(
+        self,
+        config: BacktestExecutionConfig,
+        account_config: BacktestAccountConfig | None = None,
+    ) -> None:
         if not isinstance(config, BacktestExecutionConfig):
             raise TypeError("config must be a BacktestExecutionConfig instance")
+
+        self.account: BacktestingAccountSimulator | None = None
+        if account_config is not None:
+            if not isinstance(account_config, BacktestAccountConfig):
+                raise TypeError(
+                    "account_config must be a BacktestAccountConfig instance or None"
+                )
+            if not math.isclose(
+                config.risk_reward_ratio,
+                account_config.risk_config["risk_reward_ratio"],
+                rel_tol=0.0,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "execution_config.risk_reward_ratio must match "
+                    "risk_config['risk_reward_ratio']"
+                )
+            self.account = BacktestingAccountSimulator(account_config)
 
         self.config = config
         self._trade_counter = 0
@@ -196,12 +222,64 @@ class BacktestingExecutionSimulator:
                 "strategy_snapshot": copy.deepcopy(strategy_snapshot),
             },
         }
+        if self.account is not None:
+            pending.update(
+                {
+                    "volume": None,
+                    "risk_amount": None,
+                    "estimated_sl_loss": None,
+                    "estimated_commission": None,
+                    "estimated_risk": None,
+                    "gross_pnl": None,
+                    "commission": None,
+                    "realized_pnl": None,
+                }
+            )
         self.pending_entries.append(pending)
         return self._public_trade(pending)
 
     @staticmethod
     def _public_trade(trade: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in trade.items() if k != "_context"}
+
+    @staticmethod
+    def _close_trade(
+        trade: dict[str, Any],
+        candle_timestamp: Any,
+        exit_price: float,
+        exit_reason: str,
+    ) -> None:
+        trade["status"] = "CLOSED"
+        trade["exit_timestamp"] = candle_timestamp
+        trade["exit_price"] = exit_price
+        trade["exit_reason"] = exit_reason
+
+    def _evaluate_opening_gap_exit(
+        self,
+        trade: dict[str, Any],
+        candle_timestamp: Any,
+        exec_open: float,
+    ) -> bool:
+        direction = trade["direction"]
+        stop_loss = trade["stop_loss"]
+        take_profit = trade["take_profit"]
+
+        if direction == "BUY":
+            if exec_open <= stop_loss:
+                self._close_trade(trade, candle_timestamp, exec_open, "STOP_LOSS")
+                return True
+            if exec_open >= take_profit:
+                self._close_trade(trade, candle_timestamp, exec_open, "TAKE_PROFIT")
+                return True
+        else:
+            if exec_open >= stop_loss:
+                self._close_trade(trade, candle_timestamp, exec_open, "STOP_LOSS")
+                return True
+            if exec_open <= take_profit:
+                self._close_trade(trade, candle_timestamp, exec_open, "TAKE_PROFIT")
+                return True
+
+        return False
 
     def _evaluate_exit_on_candle(
         self,
@@ -211,6 +289,9 @@ class BacktestingExecutionSimulator:
         exec_high: float,
         exec_low: float,
     ) -> bool:
+        if self._evaluate_opening_gap_exit(trade, candle_timestamp, exec_open):
+            return True
+
         direction = trade["direction"]
         stop_loss = trade["stop_loss"]
         take_profit = trade["take_profit"]
@@ -219,47 +300,30 @@ class BacktestingExecutionSimulator:
         exit_reason: str | None = None
 
         if direction == "BUY":
-            if exec_open <= stop_loss:
-                exit_price = exec_open
+            sl_hit = exec_low <= stop_loss
+            tp_hit = exec_high >= take_profit
+            if sl_hit:
+                # Conservative ambiguity rule: SL wins if both are touched.
+                exit_price = stop_loss
                 exit_reason = "STOP_LOSS"
-            elif exec_open >= take_profit:
-                exit_price = exec_open
+            elif tp_hit:
+                exit_price = take_profit
                 exit_reason = "TAKE_PROFIT"
-            else:
-                sl_hit = exec_low <= stop_loss
-                tp_hit = exec_high >= take_profit
-                if sl_hit:
-                    # Conservative ambiguity rule: SL wins if both are touched.
-                    exit_price = stop_loss
-                    exit_reason = "STOP_LOSS"
-                elif tp_hit:
-                    exit_price = take_profit
-                    exit_reason = "TAKE_PROFIT"
         else:
-            if exec_open >= stop_loss:
-                exit_price = exec_open
+            sl_hit = exec_high >= stop_loss
+            tp_hit = exec_low <= take_profit
+            if sl_hit:
+                # Conservative ambiguity rule: SL wins if both are touched.
+                exit_price = stop_loss
                 exit_reason = "STOP_LOSS"
-            elif exec_open <= take_profit:
-                exit_price = exec_open
+            elif tp_hit:
+                exit_price = take_profit
                 exit_reason = "TAKE_PROFIT"
-            else:
-                sl_hit = exec_high >= stop_loss
-                tp_hit = exec_low <= take_profit
-                if sl_hit:
-                    # Conservative ambiguity rule: SL wins if both are touched.
-                    exit_price = stop_loss
-                    exit_reason = "STOP_LOSS"
-                elif tp_hit:
-                    exit_price = take_profit
-                    exit_reason = "TAKE_PROFIT"
 
         if exit_reason is None or exit_price is None:
             return False
 
-        trade["status"] = "CLOSED"
-        trade["exit_timestamp"] = candle_timestamp
-        trade["exit_price"] = exit_price
-        trade["exit_reason"] = exit_reason
+        self._close_trade(trade, candle_timestamp, exit_price, exit_reason)
         return True
 
     def process_m1_candle(
@@ -267,8 +331,8 @@ class BacktestingExecutionSimulator:
         candle: dict[str, Any],
         strategy: BacktestingStrategy,
     ) -> dict[str, list[dict[str, Any]]]:
-        bid_open, bid_high, bid_low, _, spread_points = _validate_m1_candle(
-            candle
+        bid_open, bid_high, bid_low, bid_close, spread_points = (
+            _validate_m1_candle(candle)
         )
         bid_open_dec = Decimal(str(bid_open))
         spread_price_dec = Decimal(str(spread_points)) * Decimal(
@@ -277,11 +341,39 @@ class BacktestingExecutionSimulator:
         spread_price = spread_points * self.config.point_size
         candle_ts = candle.get("timestamp")
 
+        ask_open = bid_open + spread_price
+        ask_high = bid_high + spread_price
+        ask_low = bid_low + spread_price
+
+        if self.account is not None:
+            self.account.on_new_candle(candle_ts)
+
         newly_opened: list[dict[str, Any]] = []
         newly_rejected: list[dict[str, Any]] = []
         newly_closed: list[dict[str, Any]] = []
 
-        # 1. Fill pending entries at the opening of this next M1 candle.
+        # 1. Process opening-price gap exits for already-open positions.
+        remaining_after_open_gaps: list[dict[str, Any]] = []
+        for trade in self.open_trades:
+            exec_open = bid_open if trade["direction"] == "BUY" else ask_open
+            if self._evaluate_opening_gap_exit(trade, candle_ts, exec_open):
+                if self.account is not None:
+                    self.account.record_trade_close(trade)
+                public_closed = self._public_trade(trade)
+                self.closed_trades.append(public_closed)
+                newly_closed.append(public_closed)
+            else:
+                remaining_after_open_gaps.append(trade)
+        self.open_trades = remaining_after_open_gaps
+
+        if self.account is not None:
+            self.account.mark_to_market(
+                self.open_trades,
+                bid_open,
+                spread_price_dec,
+            )
+
+        # 2. Fill pending entries at the opening of this next M1 candle.
         pending_batch = self.pending_entries
         self.pending_entries = []
 
@@ -323,6 +415,34 @@ class BacktestingExecutionSimulator:
                 newly_rejected.append(public_record)
                 continue
 
+            if self.account is not None:
+                risk_eval = self.account.evaluate_entry(
+                    entry_price=entry_price,
+                    stop_loss=stop_loss,
+                    direction=direction,
+                    open_trades_count=len(self.open_trades),
+                )
+                if not risk_eval["approved"]:
+                    pending["stop_loss"] = stop_loss
+                    pending["take_profit"] = take_profit
+                    pending["status"] = "REJECTED"
+                    pending["rejection_reason"] = risk_eval["message"]
+                    public_record = self._public_trade(pending)
+                    self.rejected_trades.append(public_record)
+                    self.trade_history.append(public_record)
+                    newly_rejected.append(public_record)
+                    continue
+
+                pending["volume"] = risk_eval["volume"]
+                pending["risk_amount"] = risk_eval["risk_amount"]
+                pending["estimated_sl_loss"] = risk_eval["estimated_sl_loss"]
+                pending["estimated_commission"] = risk_eval[
+                    "estimated_commission"
+                ]
+                pending["estimated_risk"] = risk_eval["estimated_risk"]
+                pending["commission"] = risk_eval["estimated_commission"]
+                self.account.record_trade_open()
+
             pending["stop_loss"] = stop_loss
             pending["take_profit"] = take_profit
             pending["status"] = "OPEN"
@@ -331,11 +451,7 @@ class BacktestingExecutionSimulator:
             self.trade_history.append(pending)
             newly_opened.append(self._public_trade(pending))
 
-        # 2. Evaluate exits on all currently open trades using this candle.
-        ask_open = bid_open + spread_price
-        ask_high = bid_high + spread_price
-        ask_low = bid_low + spread_price
-
+        # 3. Evaluate intrabar exits on remaining and newly opened trades.
         remaining_open: list[dict[str, Any]] = []
         for trade in self.open_trades:
             if trade["direction"] == "BUY":
@@ -348,6 +464,8 @@ class BacktestingExecutionSimulator:
                 )
 
             if closed:
+                if self.account is not None:
+                    self.account.record_trade_close(trade)
                 public_closed = self._public_trade(trade)
                 self.closed_trades.append(public_closed)
                 newly_closed.append(public_closed)
@@ -356,6 +474,13 @@ class BacktestingExecutionSimulator:
 
         self.open_trades = remaining_open
 
+        if self.account is not None:
+            self.account.mark_to_market(
+                self.open_trades,
+                bid_close,
+                spread_price_dec,
+            )
+
         return {
             "opened": newly_opened,
             "closed": newly_closed,
@@ -363,10 +488,13 @@ class BacktestingExecutionSimulator:
         }
 
     def snapshot(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "pending": [self._public_trade(t) for t in self.pending_entries],
             "open_trades": [self._public_trade(t) for t in self.open_trades],
             "closed_trades": list(self.closed_trades),
             "rejected_trades": list(self.rejected_trades),
             "history": [self._public_trade(t) for t in self.trade_history],
         }
+        if self.account is not None:
+            payload["account"] = self.account.snapshot()
+        return payload

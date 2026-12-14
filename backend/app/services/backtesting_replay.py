@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import Any
 
+from app.services.backtesting_account import BacktestAccountConfig
 from app.services.backtesting_clock import MultiTimeframeReplayClock
 from app.services.backtesting_execution import BacktestingExecutionSimulator
 from app.services.backtesting_indicator_replay import BacktestingIndicatorReplay
@@ -20,6 +21,7 @@ class BacktestingReplay:
         strategy: str | BacktestingStrategy = "smc",
         registry: StrategyRegistry | None = None,
         execution_config: BacktestExecutionConfig | None = None,
+        account_config: BacktestAccountConfig | None = None,
     ):
         self.symbol = symbol
         active_registry = registry or DEFAULT_STRATEGY_REGISTRY
@@ -40,6 +42,16 @@ class BacktestingReplay:
             raise TypeError(
                 "execution_config must be a BacktestExecutionConfig instance or None"
             )
+
+        if account_config is not None:
+            if not isinstance(account_config, BacktestAccountConfig):
+                raise TypeError(
+                    "account_config must be a BacktestAccountConfig instance or None"
+                )
+            if execution_config is None:
+                raise ValueError(
+                    "execution_config is required when account_config is provided"
+                )
 
         missing_timeframes = [
             tf for tf in self.strategy.required_timeframes
@@ -69,11 +81,19 @@ class BacktestingReplay:
             else None
         )
         self.execution = (
-            BacktestingExecutionSimulator(execution_config)
+            BacktestingExecutionSimulator(
+                execution_config,
+                account_config=account_config,
+            )
             if execution_config is not None
             else None
         )
         self.decision_count = 0
+
+    def get_performance_summary(self) -> dict[str, Any] | None:
+        if self.execution is None or self.execution.account is None:
+            return None
+        return self.execution.account.get_performance_summary()
 
     def advance(self, decision_time: datetime):
         clock_result = self.clock.advance(decision_time)
@@ -134,8 +154,10 @@ class BacktestingReplay:
                 )
 
         execution_payload = None
+        account_payload = None
         if self.execution is not None:
             exec_snapshot = self.execution.snapshot()
+            account_payload = exec_snapshot.get("account")
             execution_payload = {
                 **execution_events,
                 **exec_snapshot,
@@ -156,4 +178,5 @@ class BacktestingReplay:
             "decision_count": self.decision_count,
             "strategy": strategy_result,
             "execution": execution_payload,
+            "account": account_payload,
         }
