@@ -61,3 +61,21 @@ def test_snapshot_returns_latest_state_for_all_timeframes():
 
     assert snapshots["M1"]["candles_analyzed"] == 1
     assert snapshots["M5"] is None
+
+
+def test_smc_replay_does_not_recalculate_unchanged_timeframes(monkeypatch):
+    replay = BacktestingSMCReplay()
+    replay.update({"M1": [candle(0)], "M5": [candle(0)]})
+
+    calls = []
+    original_snapshot = replay.engines["M5"].snapshot
+
+    def tracked_snapshot():
+        calls.append("M5")
+        return original_snapshot()
+
+    monkeypatch.setattr(replay.engines["M5"], "snapshot", tracked_snapshot)
+
+    replay.update({"M1": [candle(1)], "M5": []})
+    assert calls == []
+    assert replay.snapshot()["M5"]["candles_analyzed"] == 1

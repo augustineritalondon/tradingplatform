@@ -32,19 +32,24 @@ class _IndicatorState:
 
         self.count += 1
 
-        self.ema20_seed.append(close)
-        self.ema50_seed.append(close)
-
-        if self.count == 20:
+        if self.count < 20:
+            self.ema20_seed.append(close)
+        elif self.count == 20:
+            self.ema20_seed.append(close)
             self.previous_ema20 = sum(self.ema20_seed) / 20
-        elif self.count > 20:
+            self.ema20_seed.clear()
+        else:
             self.previous_ema20 += (
                 (close - self.previous_ema20) * (2 / 21)
             )
 
-        if self.count == 50:
+        if self.count < 50:
+            self.ema50_seed.append(close)
+        elif self.count == 50:
+            self.ema50_seed.append(close)
             self.previous_ema50 = sum(self.ema50_seed) / 50
-        elif self.count > 50:
+            self.ema50_seed.clear()
+        else:
             self.previous_ema50 += (
                 (close - self.previous_ema50) * (2 / 51)
             )

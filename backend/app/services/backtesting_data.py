@@ -1,4 +1,5 @@
 import csv
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,13 @@ def load_historical_candles(
     symbol: str,
     timeframe: str,
 ) -> dict[str, Any]:
+    """Load, validate, deduplicate, and chronologically sort MT5 CSV candles.
+
+    Duplicate timestamp policy:
+        The first valid candle for a given timestamp is retained. Subsequent
+        rows with the same timestamp are rejected and counted in both
+        ``rejected_count`` and ``duplicate_count``.
+    """
     if timeframe not in TIMEFRAME_MINUTES:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
 
@@ -33,6 +41,10 @@ def load_historical_candles(
 
     candles = []
     rejected = 0
+    duplicates = 0
+    out_of_order = 0
+    seen_timestamps: set[datetime] = set()
+    last_timestamp: datetime | None = None
 
     with path.open("r", newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
@@ -59,17 +71,36 @@ def load_historical_candles(
                     "spread": int(row["spread"]),
                     "real_volume": int(row["real_volume"]),
                 }
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, AttributeError):
                 rejected += 1
                 continue
 
-            if not validate_candle(candle):
+            if not all(
+                math.isfinite(candle[field])
+                for field in ("open", "high", "low", "close")
+            ):
                 rejected += 1
                 continue
 
+            if candle["real_volume"] < 0 or not validate_candle(candle):
+                rejected += 1
+                continue
+
+            ts = candle["timestamp"]
+            if ts in seen_timestamps:
+                rejected += 1
+                duplicates += 1
+                continue
+
+            if last_timestamp is not None and ts < last_timestamp:
+                out_of_order += 1
+
+            seen_timestamps.add(ts)
+            last_timestamp = ts
             candles.append(candle)
 
-    candles.sort(key=lambda item: item["timestamp"])
+    if out_of_order > 0:
+        candles.sort(key=lambda item: item["timestamp"])
 
     return {
         "success": True,
@@ -79,6 +110,8 @@ def load_historical_candles(
         "total_received": len(candles) + rejected,
         "valid_count": len(candles),
         "rejected_count": rejected,
+        "duplicate_count": duplicates,
+        "out_of_order_count": out_of_order,
         "start": candles[0]["timestamp"] if candles else None,
         "end": candles[-1]["timestamp"] if candles else None,
     }

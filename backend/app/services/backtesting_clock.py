@@ -12,10 +12,19 @@ TIMEFRAME_MINUTES = {
 
 
 class MultiTimeframeReplayClock:
+    """Chronological multi-timeframe replay clock without lookahead.
+
+    Assumes each candle's ``timestamp`` represents the candle open time and is
+    comparable with ``decision_time`` (same timezone or both naive UTC/server
+    time). A candle becomes available only once ``timestamp + duration <=
+    decision_time``.
+    """
+
     def __init__(self, timeframe_data: dict[str, list[dict[str, Any]]]):
         self.timeframe_data = {}
         self.cursors = {}
         self.latest_closed = {}
+        self.last_decision_time: datetime | None = None
 
         for timeframe, candles in timeframe_data.items():
             if timeframe not in TIMEFRAME_MINUTES:
@@ -27,6 +36,13 @@ class MultiTimeframeReplayClock:
             self.latest_closed[timeframe] = None
 
     def advance(self, decision_time: datetime) -> dict[str, Any]:
+        if (
+            self.last_decision_time is not None
+            and decision_time < self.last_decision_time
+        ):
+            raise ValueError("decision_time must be chronological")
+
+        self.last_decision_time = decision_time
         newly_closed = {}
 
         for timeframe, candles in self.timeframe_data.items():

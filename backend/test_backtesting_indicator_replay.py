@@ -80,3 +80,52 @@ def test_incremental_indicators_match_existing_engine():
     assert actual["ema50"] == pytest.approx(expected["ema"]["ema_50"])
     assert actual["rsi"] == pytest.approx(expected["rsi"])
     assert actual["atr"] == pytest.approx(expected["atr"])
+
+
+def test_indicator_replay_insufficient_history_and_warmup():
+    replay = BacktestingIndicatorReplay()
+    candles = [candle(i) for i in range(50)]
+
+    # 14 candles: nothing ready
+    snap_14 = replay.update({"M1": candles[:14]})["M1"]
+    assert snap_14 == {"ema20": None, "ema50": None, "rsi": None, "atr": None}
+
+    # 15 candles: RSI and ATR ready, EMAs still None
+    snap_15 = replay.update({"M1": [candles[14]]})["M1"]
+    assert snap_15["rsi"] is not None
+    assert snap_15["atr"] is not None
+    assert snap_15["ema20"] is None
+    assert snap_15["ema50"] is None
+
+    # 20 candles: EMA20 ready, EMA50 still None
+    snap_20 = replay.update({"M1": candles[15:20]})["M1"]
+    assert snap_20["ema20"] is not None
+    assert snap_20["ema50"] is None
+
+    # 50 candles: all ready
+    snap_50 = replay.update({"M1": candles[20:50]})["M1"]
+    assert all(value is not None for value in snap_50.values())
+
+
+def test_indicator_replay_zero_loss_and_zero_gain_rsi_edge_cases():
+    from app.services.indicator_engine import calculate_indicator_snapshot
+
+    flat_candles = [
+        {
+            "timestamp": datetime(2026, 12, 1) + timedelta(minutes=i),
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+        }
+        for i in range(20)
+    ]
+    up_candles = [candle(i) for i in range(20)]
+
+    flat_replay = BacktestingIndicatorReplay()
+    flat_snap = flat_replay.update({"M1": flat_candles})["M1"]
+    assert flat_snap["rsi"] == calculate_indicator_snapshot(flat_candles)["rsi"] == 50.0
+
+    up_replay = BacktestingIndicatorReplay()
+    up_snap = up_replay.update({"M1": up_candles})["M1"]
+    assert up_snap["rsi"] == calculate_indicator_snapshot(up_candles)["rsi"] == 100.0

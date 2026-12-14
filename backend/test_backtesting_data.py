@@ -96,3 +96,69 @@ def test_missing_file_raises_error(tmp_path):
         load_historical_candles(
             tmp_path, "Volatility 25 Index", "M1"
         )
+
+
+def test_rejects_duplicate_timestamps_and_reports_counts(tmp_path):
+    path = tmp_path / "Volatility_25_Index_M1.csv"
+    write_csv(path, [
+        candle("2026.12.10 10:00:00", close="100"),
+        candle("2026.12.10 10:00:00", close="101"),
+        candle("2026.12.10 10:01:00", close="100.5"),
+    ])
+
+    result = load_historical_candles(
+        tmp_path, "Volatility 25 Index", "M1"
+    )
+
+    assert result["total_received"] == 3
+    assert result["valid_count"] == 2
+    assert result["rejected_count"] == 1
+    assert result["duplicate_count"] == 1
+    assert result["candles"][0]["close"] == 100.0
+
+
+def test_rejects_non_finite_and_negative_real_volume_rows(tmp_path):
+    path = tmp_path / "Volatility_25_Index_M1.csv"
+    nan_row = candle("2026.12.10 10:00:00")
+    nan_row["close"] = "nan"
+    neg_real = candle("2026.12.10 10:01:00")
+    neg_real["real_volume"] = "-5"
+
+    write_csv(path, [
+        nan_row,
+        neg_real,
+        candle("2026.12.10 10:02:00"),
+    ])
+
+    result = load_historical_candles(
+        tmp_path, "Volatility 25 Index", "M1"
+    )
+
+    assert result["total_received"] == 3
+    assert result["valid_count"] == 1
+    assert result["rejected_count"] == 2
+
+
+def test_empty_file_raises_value_error(tmp_path):
+    path = tmp_path / "Volatility_25_Index_M1.csv"
+    path.write_text("", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Invalid CSV columns"):
+        load_historical_candles(
+            tmp_path, "Volatility 25 Index", "M1"
+        )
+
+
+def test_header_only_file_returns_empty_candles(tmp_path):
+    path = tmp_path / "Volatility_25_Index_M1.csv"
+    write_csv(path, [])
+
+    result = load_historical_candles(
+        tmp_path, "Volatility 25 Index", "M1"
+    )
+
+    assert result["success"] is True
+    assert result["valid_count"] == 0
+    assert result["rejected_count"] == 0
+    assert result["start"] is None
+    assert result["end"] is None

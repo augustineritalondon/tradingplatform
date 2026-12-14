@@ -11,12 +11,33 @@ class IncrementalSMC:
         self.swept_equal_levels = set()
         self.active_equal_level_indices = []
         self.order_blocks = []
+        self.active_order_block_indices = []
         self.fair_value_gaps = []
         self.active_fvg_indices = []
         self.current_structure = 'UNKNOWN'
         self.broken_highs = set()
         self.broken_lows = set()
         self.active_swing_indices = []
+        self._synced_swing_count = 0
+        self._cached_inducements = []
+        self._inducement_event_count = 0
+        self._detected_inducement_levels = set()
+
+    def _sync_active_swings(self):
+        if len(self.swings) < self._synced_swing_count:
+            self.active_swing_indices = []
+            self._synced_swing_count = 0
+
+        if len(self.swings) > self._synced_swing_count:
+            for pos in range(self._synced_swing_count, len(self.swings)):
+                swing = self.swings[pos]
+                swing_index = swing["index"]
+                if swing["type"] == "HIGH" and swing_index in self.broken_highs:
+                    continue
+                if swing["type"] == "LOW" and swing_index in self.broken_lows:
+                    continue
+                self.active_swing_indices.append(pos)
+            self._synced_swing_count = len(self.swings)
 
     def update(self, candle):
         self.candles.append(candle)
@@ -105,32 +126,36 @@ class IncrementalSMC:
             if index != self.left_bars
         ]
 
+        self._sync_active_swings()
+        newly_confirmed = []
+
         if all(pivot["high"] > item["high"] for item in neighbours):
-            self.swings.append({
+            swing_high = {
                 "type": "HIGH",
                 "index": pivot_index,
                 "timestamp": pivot["timestamp"],
                 "price": pivot["high"],
                 "confirmation_index": current_index,
-            })
+            }
+            self.swings.append(swing_high)
             self.active_swing_indices.append(len(self.swings) - 1)
+            self._synced_swing_count = len(self.swings)
+            newly_confirmed.append(swing_high)
 
         if all(pivot["low"] < item["low"] for item in neighbours):
-            self.swings.append({
+            swing_low = {
                 "type": "LOW",
                 "index": pivot_index,
                 "timestamp": pivot["timestamp"],
                 "price": pivot["low"],
                 "confirmation_index": current_index,
-            })
+            }
+            self.swings.append(swing_low)
             self.active_swing_indices.append(len(self.swings) - 1)
+            self._synced_swing_count = len(self.swings)
+            newly_confirmed.append(swing_low)
 
         # Equal levels become available only when the newer swing is confirmed.
-        newly_confirmed = [
-            swing for swing in self.swings
-            if swing["confirmation_index"] == current_index
-        ]
-
         for new_swing in newly_confirmed:
             for previous_swing in self.swings:
                 if previous_swing is new_swing:
@@ -208,8 +233,12 @@ class IncrementalSMC:
         del self.active_equal_level_indices[write_index:]
 
         # Track order-block mitigation only after BOS formation.
-        for block in self.order_blocks:
+        active_ob_write = 0
+        for ob_index in self.active_order_block_indices:
+            block = self.order_blocks[ob_index]
             if current_index <= block["formation_index"]:
+                self.active_order_block_indices[active_ob_write] = ob_index
+                active_ob_write += 1
                 continue
             if block["invalidated"] or block["fully_mitigated"]:
                 continue
@@ -230,167 +259,164 @@ class IncrementalSMC:
                 candle_low <= block["high"]
                 and candle_high >= block["low"]
             )
-            if not overlaps:
-                continue
+            if overlaps:
+                if not block["mitigated"]:
+                    block["mitigated"] = True
+                    block["mitigation_index"] = current_index
 
-            if not block["mitigated"]:
-                block["mitigated"] = True
-                block["mitigation_index"] = current_index
+                zone_size = block["high"] - block["low"]
+                if zone_size > 0:
+                    fill = min(100.0, max(0.0, penetration / zone_size * 100))
+                    block["fill_percentage"] = round(
+                        max(block["fill_percentage"], fill), 2
+                    )
 
-            zone_size = block["high"] - block["low"]
-            if zone_size <= 0:
-                continue
+                    if block["fill_percentage"] >= 100.0:
+                        block["fully_mitigated"] = True
 
-            fill = min(100.0, max(0.0, penetration / zone_size * 100))
-            block["fill_percentage"] = round(
-                max(block["fill_percentage"], fill), 2
-            )
+            if not block["invalidated"] and not block["fully_mitigated"]:
+                self.active_order_block_indices[active_ob_write] = ob_index
+                active_ob_write += 1
 
-            if block["fill_percentage"] >= 100.0:
-                block["fully_mitigated"] = True
+        del self.active_order_block_indices[active_ob_write:]
 
         # Only swings confirmed before this candle can be broken.
         close_price = float(candle["close"])
+        self._sync_active_swings()
 
-        crossed_highs = [
-            swing for swing in self.swings
-            if swing["type"] == "HIGH"
-            and swing["index"] not in self.broken_highs
-            and current_index > swing["confirmation_index"]
-            and close_price > swing["price"]
-        ]
-        crossed_lows = [
-            swing for swing in self.swings
-            if swing["type"] == "LOW"
-            and swing["index"] not in self.broken_lows
-            and current_index > swing["confirmation_index"]
-            and close_price < swing["price"]
-        ]
+        crossed_highs = []
+        crossed_lows = []
+        retained_swing_indices = []
 
-        latest_high_index = max(
-            (swing["index"] for swing in crossed_highs),
-            default=None,
-        )
-        latest_low_index = max(
-            (swing["index"] for swing in crossed_lows),
-            default=None,
-        )
-
-        self.broken_highs.update(
-            swing["index"] for swing in crossed_highs
-            if swing["index"] != latest_high_index
-        )
-        self.broken_lows.update(
-            swing["index"] for swing in crossed_lows
-            if swing["index"] != latest_low_index
-        )
-
-        active_write = 0
         for swing_position in self.active_swing_indices:
             swing = self.swings[swing_position]
             swing_index = swing["index"]
-            confirmation_index = swing["confirmation_index"]
+            confirmation_index = swing.get("confirmation_index", swing_index)
 
             if current_index <= confirmation_index:
+                retained_swing_indices.append(swing_position)
                 continue
 
             if (
                 swing["type"] == "HIGH"
-                and swing_index == latest_high_index
                 and swing_index not in self.broken_highs
                 and close_price > swing["price"]
             ):
-                previous = self.current_structure
-                new_structure = "BULLISH"
-                event_type = (
-                    "BOS" if previous in ("UNKNOWN", "BULLISH")
-                    else "CHoCH"
-                )
+                crossed_highs.append((swing_index, swing))
+                continue
 
-                self.structure_events.append({
-                    "type": event_type,
-                    "direction": "BULLISH",
-                    "previous_structure": previous,
-                    "new_structure": new_structure,
-                    "broken_level": swing["price"],
-                    "swing_index": swing_index,
-                    "confirmation_index": confirmation_index,
-                    "break_index": current_index,
-                    "timestamp": candle["timestamp"],
-                })
-                self.current_structure = new_structure
-                self.broken_highs.add(swing_index)
-
-                for source_index in range(current_index - 1, max(-1, current_index - 11), -1):
-                    source = self.candles[source_index]
-                    if float(source["close"]) < float(source["open"]):
-                        self.order_blocks.append({
-                            "direction": "BULLISH",
-                            "high": float(source["open"]),
-                            "low": float(source["low"]),
-                            "candle_index": source_index,
-                            "formation_index": current_index,
-                            "timestamp": source["timestamp"],
-                            "mitigated": False,
-                            "fully_mitigated": False,
-                            "fill_percentage": 0.0,
-                            "invalidated": False,
-                            "mitigation_index": None,
-                            "invalidation_index": None,
-                        })
-                        break
-
-            elif (
+            if (
                 swing["type"] == "LOW"
-                and swing_index == latest_low_index
                 and swing_index not in self.broken_lows
                 and close_price < swing["price"]
             ):
-                previous = self.current_structure
-                new_structure = "BEARISH"
-                event_type = (
-                    "BOS" if previous in ("UNKNOWN", "BEARISH")
-                    else "CHoCH"
-                )
+                crossed_lows.append((swing_index, swing))
+                continue
 
-                self.structure_events.append({
-                    "type": event_type,
-                    "direction": "BEARISH",
-                    "previous_structure": previous,
-                    "new_structure": new_structure,
-                    "broken_level": swing["price"],
-                    "swing_index": swing_index,
-                    "confirmation_index": confirmation_index,
-                    "break_index": current_index,
-                    "timestamp": candle["timestamp"],
-                })
-                self.current_structure = new_structure
+            if swing_index not in (
+                self.broken_highs if swing["type"] == "HIGH" else self.broken_lows
+            ):
+                retained_swing_indices.append(swing_position)
+
+        self.active_swing_indices = retained_swing_indices
+
+        if crossed_highs:
+            latest_high_index, latest_high_swing = max(
+                crossed_highs, key=lambda item: item[0]
+            )
+            for swing_index, _ in crossed_highs:
+                self.broken_highs.add(swing_index)
+
+            previous = self.current_structure
+            new_structure = "BULLISH"
+            event_type = (
+                "BOS" if previous in ("UNKNOWN", "BULLISH")
+                else "CHoCH"
+            )
+
+            self.structure_events.append({
+                "type": event_type,
+                "direction": "BULLISH",
+                "previous_structure": previous,
+                "new_structure": new_structure,
+                "broken_level": latest_high_swing["price"],
+                "swing_index": latest_high_index,
+                "confirmation_index": latest_high_swing.get(
+                    "confirmation_index", latest_high_index
+                ),
+                "break_index": current_index,
+                "timestamp": candle["timestamp"],
+            })
+            self.current_structure = new_structure
+
+            for source_index in range(current_index - 1, max(-1, current_index - 11), -1):
+                source = self.candles[source_index]
+                if float(source["close"]) < float(source["open"]):
+                    self.order_blocks.append({
+                        "direction": "BULLISH",
+                        "high": float(source["open"]),
+                        "low": float(source["low"]),
+                        "candle_index": source_index,
+                        "formation_index": current_index,
+                        "timestamp": source["timestamp"],
+                        "mitigated": False,
+                        "fully_mitigated": False,
+                        "fill_percentage": 0.0,
+                        "invalidated": False,
+                        "mitigation_index": None,
+                        "invalidation_index": None,
+                    })
+                    self.active_order_block_indices.append(len(self.order_blocks) - 1)
+                    break
+
+        if crossed_lows:
+            latest_low_index, latest_low_swing = max(
+                crossed_lows, key=lambda item: item[0]
+            )
+            for swing_index, _ in crossed_lows:
                 self.broken_lows.add(swing_index)
 
-                for source_index in range(current_index - 1, max(-1, current_index - 11), -1):
-                    source = self.candles[source_index]
-                    if float(source["close"]) > float(source["open"]):
-                        self.order_blocks.append({
-                            "direction": "BEARISH",
-                            "high": float(source["high"]),
-                            "low": float(source["open"]),
-                            "candle_index": source_index,
-                            "formation_index": current_index,
-                            "timestamp": source["timestamp"],
-                            "mitigated": False,
-                            "fully_mitigated": False,
-                            "fill_percentage": 0.0,
-                            "invalidated": False,
-                            "mitigation_index": None,
-                            "invalidation_index": None,
-                        })
-                        break
+            previous = self.current_structure
+            new_structure = "BEARISH"
+            event_type = (
+                "BOS" if previous in ("UNKNOWN", "BEARISH")
+                else "CHoCH"
+            )
 
-            if swing_index not in self.broken_highs and swing_index not in self.broken_lows:
-                self.active_swing_indices[active_write] = swing_position
-                active_write += 1
+            self.structure_events.append({
+                "type": event_type,
+                "direction": "BEARISH",
+                "previous_structure": previous,
+                "new_structure": new_structure,
+                "broken_level": latest_low_swing["price"],
+                "swing_index": latest_low_index,
+                "confirmation_index": latest_low_swing.get(
+                    "confirmation_index", latest_low_index
+                ),
+                "break_index": current_index,
+                "timestamp": candle["timestamp"],
+            })
+            self.current_structure = new_structure
 
-        del self.active_swing_indices[active_write:]
+            for source_index in range(current_index - 1, max(-1, current_index - 11), -1):
+                source = self.candles[source_index]
+                if float(source["close"]) > float(source["open"]):
+                    self.order_blocks.append({
+                        "direction": "BEARISH",
+                        "high": float(source["high"]),
+                        "low": float(source["open"]),
+                        "candle_index": source_index,
+                        "formation_index": current_index,
+                        "timestamp": source["timestamp"],
+                        "mitigated": False,
+                        "fully_mitigated": False,
+                        "fill_percentage": 0.0,
+                        "invalidated": False,
+                        "mitigation_index": None,
+                        "invalidation_index": None,
+                    })
+                    self.active_order_block_indices.append(len(self.order_blocks) - 1)
+                    break
 
     def snapshot(self):
         confirmed_highs = [
@@ -418,10 +444,12 @@ class IncrementalSMC:
                     "equilibrium": (high + low) / 2,
                 }
 
-        inducements = []
-        detected_levels = set()
+        if len(self.structure_events) < self._inducement_event_count:
+            self._cached_inducements = []
+            self._inducement_event_count = 0
+            self._detected_inducement_levels = set()
 
-        for event in self.structure_events:
+        for event in self.structure_events[self._inducement_event_count:]:
             direction = event["direction"]
             break_index = event["break_index"]
 
@@ -441,7 +469,7 @@ class IncrementalSMC:
 
             for swing in candidates:
                 key = (direction, swing["index"])
-                if key in detected_levels:
+                if key in self._detected_inducement_levels:
                     continue
 
                 level = float(swing["price"])
@@ -459,7 +487,7 @@ class IncrementalSMC:
                     )
 
                     if swept:
-                        inducements.append({
+                        self._cached_inducements.append({
                             "type": "INDUCEMENT",
                             "direction": direction,
                             "liquidity_level": level,
@@ -468,11 +496,13 @@ class IncrementalSMC:
                             "break_index": break_index,
                             "timestamp": candle["timestamp"],
                         })
-                        detected_levels.add(key)
+                        self._detected_inducement_levels.add(key)
                         break
 
+        self._inducement_event_count = len(self.structure_events)
+
         return {
-            "inducements": inducements,
+            "inducements": list(self._cached_inducements),
             "premium_discount": premium_discount,
             "swings": list(self.swings),
             "structure_events": list(self.structure_events),

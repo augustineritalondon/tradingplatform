@@ -27,8 +27,10 @@ class BacktestingReplay:
         required_timeframes = ("M1", "M5", "M15", "H1", "H4")
         strategy_result = None
 
-        if all(
-            self.smc.snapshot().get(tf) is not None
+        has_new_candles = any(newly_closed.values())
+
+        if has_new_candles and all(
+            smc_snapshots.get(tf) is not None
             and indicator_snapshots.get(tf) is not None
             for tf in required_timeframes
         ):
@@ -37,7 +39,7 @@ class BacktestingReplay:
                 for tf in required_timeframes
             }
             smc_data = {
-                tf: self.smc.snapshot()[tf]
+                tf: smc_snapshots[tf]
                 for tf in required_timeframes
             }
             strategy_result = analyze_strategy(
@@ -50,7 +52,7 @@ class BacktestingReplay:
             "decision_time": decision_time,
             "newly_closed": newly_closed,
             "latest_closed": clock_result["latest_closed"],
-            "smc": self.smc.snapshot(),
+            "smc": smc_snapshots,
             "indicators": indicator_snapshots,
             "decision_count": self.decision_count,
             "strategy": strategy_result,

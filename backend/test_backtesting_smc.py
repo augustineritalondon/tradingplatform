@@ -637,3 +637,164 @@ def test_smc_adapter_maps_confirmed_swings_for_stop_loss():
             "swing_low": 12.5,
         },
     ]
+
+
+def test_bearish_bos_cannot_occur_before_swing_confirmation():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    candles = [
+        {"timestamp": str(i), "open": 10 if i == 4 else 11,
+         "high": high, "low": low, "close": close}
+        for i, (high, low, close) in enumerate([
+            (13, 9, 11),
+            (12, 8, 10),
+            (11, 5, 9),
+            (12, 7, 10),
+            (13, 8, 11),
+            (11, 4, 4),
+        ])
+    ]
+
+    for candle in candles[:5]:
+        engine.update(candle)
+
+    assert engine.snapshot()["structure_events"] == []
+
+    engine.update(candles[5])
+
+    events = engine.snapshot()["structure_events"]
+    assert len(events) == 1
+    assert events[0]["type"] == "BOS"
+    assert events[0]["direction"] == "BEARISH"
+    assert events[0]["swing_index"] == 2
+    assert events[0]["confirmation_index"] == 4
+    assert events[0]["break_index"] == 5
+
+
+def test_broken_swing_does_not_generate_duplicate_bos_events():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    candles = [
+        (8, 4, 6),
+        (9, 5, 7),
+        (12, 6, 8),
+        (10, 5, 7),
+        (9, 4, 6),
+        (13, 6, 13),
+        (14, 11, 14),
+    ]
+
+    for i, (high, low, close) in enumerate(candles):
+        engine.update({
+            "timestamp": str(i),
+            "open": 7 if i == 4 else 6,
+            "high": high,
+            "low": low,
+            "close": close,
+        })
+
+    events = engine.snapshot()["structure_events"]
+    assert len(events) == 1
+    assert events[0]["break_index"] == 5
+
+
+def test_order_block_partial_mitigation_and_full_mitigation():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    # Candle 4 is bearish (open=8, low=4, close=6) -> BULLISH OB [4, 8].
+    candles = [
+        {"timestamp": "0", "open": 6, "high": 8, "low": 4, "close": 6},
+        {"timestamp": "1", "open": 6, "high": 9, "low": 5, "close": 7},
+        {"timestamp": "2", "open": 6, "high": 12, "low": 6, "close": 8},
+        {"timestamp": "3", "open": 6, "high": 10, "low": 5, "close": 7},
+        {"timestamp": "4", "open": 8, "high": 9, "low": 4, "close": 6},
+        {"timestamp": "5", "open": 6, "high": 13, "low": 6, "close": 13},
+        # Partial mitigation: dips to 6.0 (50% of [4, 8]), closes at 10.
+        {"timestamp": "6", "open": 10, "high": 11, "low": 6, "close": 10},
+        # Full mitigation: dips to 4.0 (100% of [4, 8]), closes at 9.
+        {"timestamp": "7", "open": 9, "high": 10, "low": 4, "close": 9},
+    ]
+
+    for candle in candles[:7]:
+        engine.update(candle)
+
+    block = engine.snapshot()["order_blocks"][0]
+    assert block["mitigated"] is True
+    assert block["mitigation_index"] == 6
+    assert block["fill_percentage"] == 50.0
+    assert block["fully_mitigated"] is False
+    assert block["invalidated"] is False
+
+    engine.update(candles[7])
+
+    block = engine.snapshot()["order_blocks"][0]
+    assert block["fill_percentage"] == 100.0
+    assert block["fully_mitigated"] is True
+    assert engine.active_order_block_indices == []
+
+
+def test_fvg_mitigation_full_fill_and_active_removal():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+
+    # Bullish FVG between candle 0 high (10) and candle 2 low (12): [10, 12]
+    # Bearish FVG between candle 3 low (9) and candle 5 high (7): [7, 9]
+    candles = [
+        {"timestamp": "0", "open": 6, "high": 10, "low": 5, "close": 9},
+        {"timestamp": "1", "open": 9, "high": 12, "low": 8, "close": 11},
+        {"timestamp": "2", "open": 12, "high": 15, "low": 12, "close": 14},
+        {"timestamp": "3", "open": 14, "high": 15, "low": 9, "close": 10},
+        {"timestamp": "4", "open": 10, "high": 12.5, "low": 8, "close": 8.5},
+        {"timestamp": "5", "open": 8, "high": 7, "low": 5, "close": 6},
+        {"timestamp": "6", "open": 6, "high": 9.5, "low": 5.5, "close": 7},
+    ]
+
+    for candle in candles[:4]:
+        engine.update(candle)
+
+    bullish_gap = engine.snapshot()["fair_value_gaps"][0]
+    assert bullish_gap["direction"] == "BULLISH"
+    assert bullish_gap["mitigated"] is True
+    assert bullish_gap["mitigation_index"] == 3
+    assert bullish_gap["filled"] is True
+    assert bullish_gap["fill_index"] == 3
+    assert engine.active_fvg_indices == []
+
+    for candle in candles[4:]:
+        engine.update(candle)
+
+    gaps = engine.snapshot()["fair_value_gaps"]
+    bearish_gap = gaps[1]
+    assert bearish_gap["direction"] == "BEARISH"
+    assert bearish_gap["mitigated"] is True
+    assert bearish_gap["mitigation_index"] == 6
+    assert bearish_gap["filled"] is True
+    assert bearish_gap["fill_index"] == 6
+    assert engine.active_fvg_indices == []
+
+    # Subsequent candle should not mutate already filled gaps.
+    engine.update({"timestamp": "7", "open": 7, "high": 20, "low": 1, "close": 10})
+    assert engine.snapshot()["fair_value_gaps"][0]["fill_index"] == 3
+    assert engine.snapshot()["fair_value_gaps"][1]["fill_index"] == 6
+
+
+def test_manual_swing_fixture_respects_confirmation_index():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+    engine.candles = [
+        {"timestamp": str(i), "open": 5, "high": 10, "low": 0, "close": 5}
+        for i in range(5)
+    ]
+    engine.swings = [
+        {"type": "HIGH", "index": 3, "timestamp": "3",
+         "price": 8, "confirmation_index": 5},
+    ]
+
+    # At index 5, confirmation_index == 5, so it cannot break yet.
+    engine.update({"timestamp": "5", "open": 5, "high": 12, "low": 1, "close": 10})
+    assert engine.snapshot()["structure_events"] == []
+
+    # At index 6, it is now eligible and should break.
+    engine.update({"timestamp": "6", "open": 10, "high": 13, "low": 9, "close": 11})
+    events = engine.snapshot()["structure_events"]
+    assert len(events) == 1
+    assert events[0]["swing_index"] == 3
+    assert events[0]["break_index"] == 6

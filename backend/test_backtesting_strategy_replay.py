@@ -71,3 +71,33 @@ def test_strategy_receives_correct_symbol_and_timeframe_data(monkeypatch):
     assert set(captured["smc"]) == {"M1", "M5", "M15", "H1", "H4"}
     assert captured["indicators"]["M1"] is not None
     assert captured["smc"]["M1"] is not None
+
+
+def test_strategy_not_evaluated_twice_for_duplicate_decision_time(monkeypatch):
+    calls = []
+
+    def fake_strategy(symbol, indicators, smc):
+        calls.append((symbol, indicators, smc))
+        return {"signal": "NO_TRADE"}
+
+    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+
+    start = datetime(2026, 12, 1, 0, 0)
+    replay = BacktestingReplay(market_data(start))
+
+    first = replay.advance(start + timedelta(hours=4))
+    second = replay.advance(start + timedelta(hours=4))
+
+    assert first["strategy"] == {"signal": "NO_TRADE"}
+    assert second["strategy"] is None
+    assert len(calls) == 1
+
+
+def test_strategy_handles_unwarmed_indicators_without_false_signal():
+    start = datetime(2026, 12, 1, 0, 0)
+    replay = BacktestingReplay(market_data(start))
+
+    result = replay.advance(start + timedelta(hours=4))
+
+    assert result["strategy"] is not None
+    assert result["strategy"]["success"] is False
