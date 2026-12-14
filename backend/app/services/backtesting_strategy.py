@@ -1,7 +1,36 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+import math
 from typing import Any, Callable
 
 from app.services.backtesting_clock import TIMEFRAME_MINUTES
+
+
+@dataclass(frozen=True)
+class BacktestExecutionConfig:
+    """Explicit configuration for historical trade execution simulation."""
+
+    point_size: float
+    risk_reward_ratio: float
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.point_size, bool)
+            or not isinstance(self.point_size, (int, float))
+            or not math.isfinite(self.point_size)
+            or self.point_size <= 0
+        ):
+            raise ValueError("point_size must be a finite number greater than zero")
+
+        if (
+            isinstance(self.risk_reward_ratio, bool)
+            or not isinstance(self.risk_reward_ratio, (int, float))
+            or not math.isfinite(self.risk_reward_ratio)
+            or self.risk_reward_ratio <= 0
+        ):
+            raise ValueError(
+                "risk_reward_ratio must be a finite number greater than zero"
+            )
 
 
 class BacktestingStrategy(ABC):
@@ -53,6 +82,24 @@ class BacktestingStrategy(ABC):
         latest_closed: dict[str, Any],
     ) -> dict[str, Any]:
         """Evaluate the strategy at the current decision point."""
+
+    def create_trade_parameters(
+        self,
+        *,
+        signal: dict[str, Any],
+        entry_price: float,
+        indicator_snapshots: dict[str, Any],
+        strategy_snapshot: Any,
+        execution_config: BacktestExecutionConfig,
+    ) -> dict[str, Any]:
+        """Generate stop-loss and take-profit levels for a pending entry."""
+        return {
+            "success": False,
+            "message": (
+                f"Strategy '{self.strategy_id}' does not implement "
+                "trade parameter generation"
+            ),
+        }
 
 
 def _is_indicator_value_ready(value: Any) -> bool:

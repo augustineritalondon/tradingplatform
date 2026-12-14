@@ -2,8 +2,10 @@ from datetime import datetime
 from typing import Any
 
 from app.services.backtesting_clock import MultiTimeframeReplayClock
+from app.services.backtesting_execution import BacktestingExecutionSimulator
 from app.services.backtesting_indicator_replay import BacktestingIndicatorReplay
 from app.services.backtesting_strategy import (
+    BacktestExecutionConfig,
     BacktestingStrategy,
     DEFAULT_STRATEGY_REGISTRY,
     StrategyRegistry,
@@ -17,6 +19,7 @@ class BacktestingReplay:
         symbol: str = "Volatility 25 Index",
         strategy: str | BacktestingStrategy = "smc",
         registry: StrategyRegistry | None = None,
+        execution_config: BacktestExecutionConfig | None = None,
     ):
         self.symbol = symbol
         active_registry = registry or DEFAULT_STRATEGY_REGISTRY
@@ -29,6 +32,13 @@ class BacktestingReplay:
         else:
             raise TypeError(
                 "strategy must be a strategy_id string or BacktestingStrategy instance"
+            )
+
+        if execution_config is not None and not isinstance(
+            execution_config, BacktestExecutionConfig
+        ):
+            raise TypeError(
+                "execution_config must be a BacktestExecutionConfig instance or None"
             )
 
         missing_timeframes = [
@@ -58,11 +68,27 @@ class BacktestingReplay:
             if self.strategy.exposes_smc_snapshot
             else None
         )
+        self.execution = (
+            BacktestingExecutionSimulator(execution_config)
+            if execution_config is not None
+            else None
+        )
         self.decision_count = 0
 
     def advance(self, decision_time: datetime):
         clock_result = self.clock.advance(decision_time)
         newly_closed = clock_result["newly_closed"]
+
+        execution_events = {"opened": [], "closed": [], "rejected": []}
+        if self.execution is not None:
+            for m1_candle in newly_closed.get("M1", []):
+                step_events = self.execution.process_m1_candle(
+                    m1_candle,
+                    self.strategy,
+                )
+                execution_events["opened"].extend(step_events["opened"])
+                execution_events["closed"].extend(step_events["closed"])
+                execution_events["rejected"].extend(step_events["rejected"])
 
         strategy_newly_closed = {
             tf: newly_closed[tf]
@@ -93,6 +119,27 @@ class BacktestingReplay:
                 strategy_snapshots,
                 clock_result["latest_closed"],
             )
+            if (
+                self.execution is not None
+                and isinstance(strategy_result, dict)
+                and strategy_result.get("trade_signal") in ("BUY", "SELL")
+            ):
+                self.execution.queue_signal(
+                    strategy_id=self.strategy.strategy_id,
+                    symbol=self.symbol,
+                    signal_timestamp=decision_time,
+                    signal=strategy_result,
+                    indicator_snapshots=indicator_snapshots,
+                    strategy_snapshot=strategy_snapshots,
+                )
+
+        execution_payload = None
+        if self.execution is not None:
+            exec_snapshot = self.execution.snapshot()
+            execution_payload = {
+                **execution_events,
+                **exec_snapshot,
+            }
 
         return {
             "decision_time": decision_time,
@@ -108,4 +155,5 @@ class BacktestingReplay:
             "indicators": indicator_snapshots,
             "decision_count": self.decision_count,
             "strategy": strategy_result,
+            "execution": execution_payload,
         }
