@@ -715,3 +715,93 @@ def test_buy_and_sell_entry_price_uses_decimal_arithmetic():
     assert sell_strategy.captured_entry_prices == [100.1]
     assert ev_sell["opened"][0]["entry_price"] == 100.1
     assert isinstance(ev_sell["opened"][0]["entry_price"], float)
+
+
+def test_pending_signal_does_not_fill_on_earlier_m1_candle():
+    config = BacktestExecutionConfig(point_size=0.001, risk_reward_ratio=2.0)
+    strategy = FixedParamsStrategy(
+        {"success": True, "direction": "BUY", "stop_loss": 99.0, "take_profit": 102.0}
+    )
+
+    sig_ts = datetime(2026, 12, 1, 10, 1, 30)
+    c_1001 = datetime(2026, 12, 1, 10, 1, 0)
+    c_1002 = datetime(2026, 12, 1, 10, 2, 0)
+
+    sim = BacktestingExecutionSimulator(config)
+    sim.queue_signal(
+        strategy_id="s",
+        symbol="V25",
+        signal_timestamp=sig_ts,
+        signal={"trade_signal": "BUY"},
+        indicator_snapshots={"M1": {"ema20": 100.0}},
+        strategy_snapshot={"marker": "kept"},
+    )
+
+    # 10:01:00 < 10:01:30 -> must remain pending and not execute.
+    ev_early = sim.process_m1_candle(
+        m1_candle(c_1001, 100.0, 100.5, 99.5, 100.2, spread=0),
+        strategy,
+    )
+    assert ev_early["opened"] == []
+    assert ev_early["rejected"] == []
+    assert len(sim.pending_entries) == 1
+
+    # 10:02:00 >= 10:01:30 -> fills at 10:02:00 with preserved snapshot.
+    ev_fill = sim.process_m1_candle(
+        m1_candle(c_1002, 100.3, 100.8, 100.1, 100.6, spread=0),
+        strategy,
+    )
+    assert len(ev_fill["opened"]) == 1
+    assert ev_fill["opened"][0]["entry_timestamp"] == c_1002
+    assert ev_fill["opened"][0]["entry_price"] == 100.3
+    assert ev_fill["opened"][0]["signal_timestamp"] == sig_ts
+    assert sim.pending_entries == []
+
+
+def test_pending_signal_at_exact_candle_open_fills_on_that_candle_and_preserves_fifo():
+    config = BacktestExecutionConfig(point_size=0.001, risk_reward_ratio=2.0)
+    strategy = FixedParamsStrategy(
+        {"success": True, "direction": "BUY", "stop_loss": 99.0, "take_profit": 102.0}
+    )
+
+    ts_1001_30 = datetime(2026, 12, 1, 10, 1, 30)
+    ts_1001_00 = datetime(2026, 12, 1, 10, 1, 0)
+    ts_1002_00 = datetime(2026, 12, 1, 10, 2, 0)
+
+    sim = BacktestingExecutionSimulator(config)
+    sim.queue_signal(
+        strategy_id="s",
+        symbol="V25",
+        signal_timestamp=ts_1001_30,
+        signal={"trade_signal": "BUY"},
+        indicator_snapshots={},
+        strategy_snapshot=None,
+    )
+    sim.queue_signal(
+        strategy_id="s",
+        symbol="V25",
+        signal_timestamp=ts_1001_00,
+        signal={"trade_signal": "BUY"},
+        indicator_snapshots={},
+        strategy_snapshot=None,
+    )
+
+    # At 10:01:00, the 10:01:00 signal fills, while 10:01:30 stays queued.
+    ev1 = sim.process_m1_candle(
+        m1_candle(ts_1001_00, 100.0, 100.5, 99.5, 100.2, spread=0),
+        strategy,
+    )
+    assert len(ev1["opened"]) == 1
+    assert ev1["opened"][0]["signal_timestamp"] == ts_1001_00
+    assert ev1["opened"][0]["entry_timestamp"] == ts_1001_00
+    assert len(sim.pending_entries) == 1
+    assert sim.pending_entries[0]["signal_timestamp"] == ts_1001_30
+
+    # At 10:02:00, the deferred 10:01:30 signal fills.
+    ev2 = sim.process_m1_candle(
+        m1_candle(ts_1002_00, 100.4, 100.8, 100.1, 100.6, spread=0),
+        strategy,
+    )
+    assert len(ev2["opened"]) == 1
+    assert ev2["opened"][0]["signal_timestamp"] == ts_1001_30
+    assert ev2["opened"][0]["entry_timestamp"] == ts_1002_00

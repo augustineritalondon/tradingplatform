@@ -376,8 +376,18 @@ class BacktestingExecutionSimulator:
         # 2. Fill pending entries at the opening of this next M1 candle.
         pending_batch = self.pending_entries
         self.pending_entries = []
+        deferred_pending: list[dict[str, Any]] = []
 
         for pending in pending_batch:
+            signal_ts = pending.get("signal_timestamp")
+            if (
+                isinstance(candle_ts, datetime)
+                and isinstance(signal_ts, datetime)
+                and candle_ts < signal_ts
+            ):
+                deferred_pending.append(pending)
+                continue
+
             direction = pending["direction"]
             entry_price_dec = (
                 bid_open_dec + spread_price_dec
@@ -450,6 +460,9 @@ class BacktestingExecutionSimulator:
             self.open_trades.append(pending)
             self.trade_history.append(pending)
             newly_opened.append(self._public_trade(pending))
+
+        if deferred_pending:
+            self.pending_entries = deferred_pending + self.pending_entries
 
         # 3. Evaluate intrabar exits on remaining and newly opened trades.
         remaining_open: list[dict[str, Any]] = []
