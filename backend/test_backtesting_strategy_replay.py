@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-import app.services.backtesting_replay as replay_module
+import app.services.backtesting_smc_strategy as smc_strategy_module
 from app.services.backtesting_replay import BacktestingReplay
 
 
@@ -14,16 +14,22 @@ def candle(timestamp, price):
     }
 
 
-def market_data(start):
+def warmed_series(end_close_time, count, step_minutes, base_price=100.0):
+    duration = timedelta(minutes=step_minutes)
+    first_open = end_close_time - duration * count
+    return [
+        candle(first_open + duration * i, base_price + i * 0.1)
+        for i in range(count)
+    ]
+
+
+def warmed_market_data(ready_time):
     return {
-        "M1": [
-            candle(start, 100),
-            candle(start + timedelta(hours=4) - timedelta(minutes=1), 101),
-        ],
-        "M5": [candle(start, 100)],
-        "M15": [candle(start, 100)],
-        "H1": [candle(start, 100)],
-        "H4": [candle(start, 100)],
+        "M1": warmed_series(ready_time, 50, 1),
+        "M5": warmed_series(ready_time, 50, 5),
+        "M15": warmed_series(ready_time, 50, 15),
+        "H1": warmed_series(ready_time, 50, 60),
+        "H4": warmed_series(ready_time, 50, 240),
     }
 
 
@@ -34,18 +40,18 @@ def test_strategy_waits_until_all_timeframes_are_available(monkeypatch):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
-    replay = BacktestingReplay(market_data(start))
+    ready_time = datetime(2026, 12, 10, 0, 0)
+    replay = BacktestingReplay(warmed_market_data(ready_time))
 
-    result = replay.advance(start + timedelta(hours=1))
-
+    # One H4 candle before ready_time: H4 has only 49 closed candles (ema50 is None).
+    result = replay.advance(ready_time - timedelta(hours=4))
     assert result["strategy"] is None
     assert calls == []
 
-    result = replay.advance(start + timedelta(hours=4))
-
+    # At ready_time: all 5 timeframes have 50 closed candles -> ready.
+    result = replay.advance(ready_time)
     assert result["strategy"] == {"signal": "NO_TRADE"}
     assert len(calls) == 1
 
@@ -59,15 +65,15 @@ def test_strategy_receives_correct_symbol_and_timeframe_data(monkeypatch):
         captured["smc"] = smc
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
+    ready_time = datetime(2026, 12, 10, 0, 0)
     replay = BacktestingReplay(
-        market_data(start),
+        warmed_market_data(ready_time),
         symbol="Volatility 25 Index",
     )
 
-    replay.advance(start + timedelta(hours=4))
+    replay.advance(ready_time)
 
     assert captured["symbol"] == "Volatility 25 Index"
     assert set(captured["indicators"]) == {"M1", "M5", "M15", "H1", "H4"}
@@ -83,27 +89,33 @@ def test_strategy_not_evaluated_twice_for_duplicate_decision_time(monkeypatch):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
-    replay = BacktestingReplay(market_data(start))
+    ready_time = datetime(2026, 12, 10, 0, 0)
+    replay = BacktestingReplay(warmed_market_data(ready_time))
 
-    first = replay.advance(start + timedelta(hours=4))
-    second = replay.advance(start + timedelta(hours=4))
+    first = replay.advance(ready_time)
+    second = replay.advance(ready_time)
 
     assert first["strategy"] == {"signal": "NO_TRADE"}
     assert second["strategy"] is None
     assert len(calls) == 1
 
 
-def test_strategy_handles_unwarmed_indicators_without_false_signal():
+def test_strategy_does_not_evaluate_with_unwarmed_indicators():
     start = datetime(2026, 12, 1, 0, 0)
-    replay = BacktestingReplay(market_data(start))
+    data = {
+        "M1": [candle(start, 100)],
+        "M5": [candle(start, 100)],
+        "M15": [candle(start, 100)],
+        "H1": [candle(start, 100)],
+        "H4": [candle(start, 100)],
+    }
+    replay = BacktestingReplay(data)
 
     result = replay.advance(start + timedelta(hours=4))
 
-    assert result["strategy"] is not None
-    assert result["strategy"]["success"] is False
+    assert result["strategy"] is None
 
 
 def test_new_h1_without_new_m1_does_not_evaluate_strategy(monkeypatch):
@@ -113,28 +125,22 @@ def test_new_h1_without_new_m1_does_not_evaluate_strategy(monkeypatch):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
-    data = {
-        "M1": [candle(start, 100)],
-        "M5": [candle(start, 100)],
-        "M15": [candle(start, 100)],
-        "H1": [candle(start, 100), candle(start + timedelta(hours=4), 105)],
-        "H4": [candle(start, 100)],
-    }
+    ready_time = datetime(2026, 12, 10, 0, 0)
+    data = warmed_market_data(ready_time)
+    # Add an extra H1 candle closing at ready_time + 1h, with no M1 candle after ready_time.
+    data["H1"].append(candle(ready_time, 120))
     replay = BacktestingReplay(data)
 
-    # First advance closes M1, M5, M15, H1(0), H4(0) -> H4 + M1 both close, 1 call.
-    replay.advance(start + timedelta(hours=4))
+    replay.advance(ready_time)
     assert len(calls) == 1
 
-    # Advance to 5h: H1(4h) closes, but no new M1 candle closes -> no strategy call.
-    result = replay.advance(start + timedelta(hours=5))
+    result = replay.advance(ready_time + timedelta(hours=1))
     assert result["strategy"] is None
     assert len(calls) == 1
-    assert len(replay.smc.candles["H1"]) == 2
-    assert len(replay.indicators.candles["H1"]) == 2
+    assert len(replay.smc.candles["H1"]) == 51
+    assert len(replay.indicators.candles["H1"]) == 51
 
 
 def test_new_m5_without_new_m1_does_not_evaluate_strategy(monkeypatch):
@@ -144,27 +150,21 @@ def test_new_m5_without_new_m1_does_not_evaluate_strategy(monkeypatch):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
-    data = {
-        "M1": [candle(start, 100)],
-        "M5": [candle(start, 100), candle(start + timedelta(hours=4), 102)],
-        "M15": [candle(start, 100)],
-        "H1": [candle(start, 100)],
-        "H4": [candle(start, 100)],
-    }
+    ready_time = datetime(2026, 12, 10, 0, 0)
+    data = warmed_market_data(ready_time)
+    data["M5"].append(candle(ready_time, 120))
     replay = BacktestingReplay(data)
 
-    replay.advance(start + timedelta(hours=4))
+    replay.advance(ready_time)
     assert len(calls) == 1
 
-    # Advance to 4h05m: M5(4h00) closes, but no new M1 candle closes -> no strategy call.
-    result = replay.advance(start + timedelta(hours=4, minutes=5))
+    result = replay.advance(ready_time + timedelta(minutes=5))
     assert result["strategy"] is None
     assert len(calls) == 1
-    assert len(replay.smc.candles["M5"]) == 2
-    assert len(replay.indicators.candles["M5"]) == 2
+    assert len(replay.smc.candles["M5"]) == 51
+    assert len(replay.indicators.candles["M5"]) == 51
 
 
 def test_new_m1_with_updated_htf_evaluates_strategy_once(monkeypatch):
@@ -174,23 +174,18 @@ def test_new_m1_with_updated_htf_evaluates_strategy_once(monkeypatch):
         captured.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
-    monkeypatch.setattr(replay_module, "analyze_strategy", fake_strategy)
+    monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
 
-    start = datetime(2026, 12, 1, 0, 0)
-    data = {
-        "M1": [
-            candle(start, 100),
-            candle(start + timedelta(hours=4, minutes=4), 110),
-        ],
-        "M5": [candle(start, 100), candle(start + timedelta(hours=4), 108)],
-        "M15": [candle(start, 100)],
-        "H1": [candle(start, 100)],
-        "H4": [candle(start, 100)],
-    }
+    ready_time = datetime(2026, 12, 10, 0, 0)
+    data = warmed_market_data(ready_time)
+    data["M5"].append(candle(ready_time, 108))
+    data["M1"].append(candle(ready_time + timedelta(minutes=4), 110))
     replay = BacktestingReplay(data)
 
-    # At 4h05m: both M5(4h00) and M1(4h04) close -> 1 evaluation using latest M5.
-    result = replay.advance(start + timedelta(hours=4, minutes=5))
-    assert result["strategy"] == {"signal": "NO_TRADE"}
+    replay.advance(ready_time)
     assert len(captured) == 1
-    assert captured[0][2]["M5"]["candles_analyzed"] == 2
+
+    result = replay.advance(ready_time + timedelta(minutes=5))
+    assert result["strategy"] == {"signal": "NO_TRADE"}
+    assert len(captured) == 2
+    assert captured[1][2]["M5"]["candles_analyzed"] == 51
