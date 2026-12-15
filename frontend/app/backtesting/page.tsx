@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
 import EquityChart, { type EquityCurvePoint } from "./EquityChart";
 
@@ -55,6 +55,38 @@ type RunStatus = {
   progress_pct: number;
   elapsed_seconds: number;
   error: string | null;
+};
+
+type TradeActivityEvent = {
+  event_type: "ENTRY" | "EXIT";
+  trade_id: string;
+  symbol: string;
+  direction: "BUY" | "SELL";
+  price: number;
+  stop_loss: number | null;
+  take_profit: number | null;
+  volume: number | null;
+  timestamp: string | null;
+  exit_reason: string | null;
+  realized_pnl: number | null;
+};
+
+type RunProgress = RunStatus & {
+  current_timestamp: string | null;
+  balance: number | null;
+  equity: number | null;
+  unrealized_pnl: number;
+  current_drawdown: number;
+  current_drawdown_pct: number;
+  max_drawdown: number;
+  max_drawdown_pct: number;
+  closed_trades: number;
+  winning_trades: number;
+  losing_trades: number;
+  win_rate: number;
+  open_trades_count: number;
+  equity_curve: EquityCurvePoint[];
+  recent_events: TradeActivityEvent[];
 };
 
 type TradeRecord = {
@@ -171,10 +203,25 @@ export default function BacktestingPage() {
   const [commissionPerLot, setCommissionPerLot] = useState("0");
 
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null);
+  const [progressData, setProgressData] = useState<RunProgress | null>(null);
   const [results, setResults] = useState<BacktestResults | null>(null);
+  const [resultsLoading, setResultsLoading] = useState(false);
+  const [resultsError, setResultsError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<TradeTab>("closed");
+
+  const mountedRef = useRef(true);
+  const activeRunIdRef = useRef<string | null>(null);
+  const fetchingResultsRunIdRef = useRef<string | null>(null);
+  const fetchedResultsRunIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const applyMetadata = useCallback((data: MetadataResponse) => {
     setMetadata(data);
@@ -286,65 +333,145 @@ export default function BacktestingPage() {
     runStatus?.status === "PENDING" ||
     runStatus?.status === "RUNNING";
 
-  useEffect(() => {
-    if (
-      !runStatus ||
-      (runStatus.status !== "PENDING" && runStatus.status !== "RUNNING")
-    ) {
+  const activeRunId = runStatus?.run_id ?? null;
+  const activeRunState = runStatus?.status ?? null;
+  const isPolling =
+    activeRunId !== null &&
+    (activeRunState === "PENDING" || activeRunState === "RUNNING");
+
+  const fetchResultsForRun = useCallback(async (targetRunId: string) => {
+    if (fetchingResultsRunIdRef.current === targetRunId) {
       return;
     }
 
-    let cancelled = false;
-    const poll = async () => {
+    fetchingResultsRunIdRef.current = targetRunId;
+    setResultsLoading(true);
+    setResultsError(null);
+
+    try {
+      const resultsRes = await fetch(
+        `${API_BASE_URL}/backtesting/runs/${targetRunId}/results`
+      );
+      if (!resultsRes.ok) {
+        let detail = `Failed to fetch results (${resultsRes.status})`;
+        try {
+          const errBody = await resultsRes.json();
+          if (typeof errBody?.detail === "string") {
+            detail = errBody.detail;
+          }
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        throw new Error(detail);
+      }
+
+      const resultData: BacktestResults = await resultsRes.json();
+      if (!mountedRef.current || activeRunIdRef.current !== targetRunId) {
+        return;
+      }
+      fetchedResultsRunIdRef.current = targetRunId;
+      setResults(resultData);
+      setActiveTab("closed");
+    } catch (err) {
+      if (!mountedRef.current || activeRunIdRef.current !== targetRunId) {
+        return;
+      }
+      setResultsError(
+        err instanceof Error ? err.message : "Failed to load backtest results"
+      );
+    } finally {
+      if (fetchingResultsRunIdRef.current === targetRunId) {
+        fetchingResultsRunIdRef.current = null;
+      }
+      if (mountedRef.current && activeRunIdRef.current === targetRunId) {
+        setResultsLoading(false);
+      }
+    }
+  }, []);
+
+  // Poll status sequentially while PENDING or RUNNING; never overlap or cancel results fetch.
+  useEffect(() => {
+    if (!isPolling || !activeRunId) {
+      return;
+    }
+
+    let stopPolling = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
       try {
         const res = await fetch(
-          `${API_BASE_URL}/backtesting/runs/${runStatus.run_id}`
+          `${API_BASE_URL}/backtesting/runs/${activeRunId}/progress`
         );
         if (!res.ok) {
-          throw new Error(`Status check failed (${res.status})`);
+          throw new Error(`Progress check failed (${res.status})`);
         }
-        const updated: RunStatus = await res.json();
-        if (cancelled) return;
-        setRunStatus(updated);
+        const updated: RunProgress = await res.json();
+        if (stopPolling || !mountedRef.current || activeRunIdRef.current !== activeRunId) {
+          return;
+        }
+        setProgressData(updated);
+        setRunStatus({
+          run_id: updated.run_id,
+          status: updated.status,
+          processed_candles: updated.processed_candles,
+          total_candles: updated.total_candles,
+          progress_pct: updated.progress_pct,
+          elapsed_seconds: updated.elapsed_seconds,
+          error: updated.error,
+        });
 
-        if (updated.status === "COMPLETED") {
-          const resultsRes = await fetch(
-            `${API_BASE_URL}/backtesting/runs/${updated.run_id}/results`
-          );
-          if (!resultsRes.ok) {
-            throw new Error(`Failed to fetch results (${resultsRes.status})`);
-          }
-          const resultData: BacktestResults = await resultsRes.json();
-          if (!cancelled) {
-            setResults(resultData);
-            setActiveTab("closed");
-          }
+        if (updated.status === "PENDING" || updated.status === "RUNNING") {
+          timerId = setTimeout(() => {
+            void pollOnce();
+          }, 1000);
         }
       } catch (err) {
-        if (!cancelled) {
-          setSubmitError(
-            err instanceof Error ? err.message : "Failed to poll backtest status"
-          );
+        if (stopPolling || !mountedRef.current || activeRunIdRef.current !== activeRunId) {
+          return;
         }
+        setSubmitError(
+          err instanceof Error ? err.message : "Failed to poll backtest status"
+        );
       }
     };
 
-    const timer = setInterval(() => {
-      void poll();
+    timerId = setTimeout(() => {
+      void pollOnce();
     }, 1000);
 
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      stopPolling = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
     };
-  }, [runStatus]);
+  }, [activeRunId, isPolling]);
+
+  // Fetch results once when the active run transitions to COMPLETED.
+  useEffect(() => {
+    if (
+      activeRunState === "COMPLETED" &&
+      activeRunId !== null &&
+      !resultsError &&
+      fetchedResultsRunIdRef.current !== activeRunId &&
+      fetchingResultsRunIdRef.current !== activeRunId
+    ) {
+      void fetchResultsForRun(activeRunId);
+    }
+  }, [activeRunId, activeRunState, resultsError, fetchResultsForRun]);
 
   const handleRunBacktest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isRunActive || !strategyId || !symbol) return;
 
     setSubmitError(null);
+    setProgressData(null);
     setResults(null);
+    setResultsError(null);
+    setResultsLoading(false);
+    fetchingResultsRunIdRef.current = null;
+    fetchedResultsRunIdRef.current = null;
     setIsSubmitting(true);
 
     try {
@@ -375,7 +502,9 @@ export default function BacktestingPage() {
         throw new Error(detail);
       }
 
-      setRunStatus(body as RunStatus);
+      const nextStatus = body as RunStatus;
+      activeRunIdRef.current = nextStatus.run_id;
+      setRunStatus(nextStatus);
     } catch (err) {
       setSubmitError(
         err instanceof Error ? err.message : "Unable to start backtest run"
@@ -398,6 +527,44 @@ export default function BacktestingPage() {
         return results.rejected_trades;
     }
   }, [results, activeTab]);
+
+  const displayedEquityCurve: EquityCurvePoint[] = useMemo(() => {
+    if (results) return results.equity_curve;
+    return progressData?.equity_curve ?? [];
+  }, [results, progressData]);
+
+  const liveBalance = results
+    ? results.account.balance
+    : progressData?.balance ?? null;
+  const liveInitialBalance = results
+    ? results.account.initial_balance
+    : Number(initialBalance) || null;
+  const liveNetProfit = results
+    ? results.performance.net_profit
+    : liveBalance !== null && liveInitialBalance !== null
+    ? liveBalance - liveInitialBalance
+    : null;
+  const liveWinRate = results
+    ? results.performance.win_rate
+    : progressData?.win_rate ?? null;
+  const liveClosedTrades = results
+    ? results.performance.total_trades
+    : progressData?.closed_trades ?? null;
+  const liveOpenTrades = results
+    ? results.counts.open_trades
+    : progressData?.open_trades_count ?? null;
+  const liveEquity = results
+    ? results.account.equity
+    : progressData?.equity ?? null;
+  const liveUnrealizedPnl = results
+    ? results.account.unrealized_pnl
+    : progressData?.unrealized_pnl ?? null;
+  const liveDrawdown = results
+    ? results.performance.max_drawdown
+    : progressData?.current_drawdown ?? null;
+  const liveDrawdownPct = results
+    ? results.performance.max_drawdown_pct
+    : progressData?.current_drawdown_pct ?? null;
 
   const minDate = toDateInputValue(selectedInstrument?.date_bounds.start);
   const maxDate = toDateInputValue(selectedInstrument?.date_bounds.end);
@@ -607,7 +774,7 @@ export default function BacktestingPage() {
                     type="number"
                     min="0.01"
                     max="3"
-                    step="0.1"
+                    step="0.01"
                     value={maxDailyLoss}
                     onChange={(e) => setMaxDailyLoss(e.target.value)}
                     disabled={isRunActive}
@@ -738,11 +905,35 @@ export default function BacktestingPage() {
                   </div>
                 )}
 
-              {(submitError || runStatus?.error) && (
-                <p className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
-                  {submitError || runStatus?.error}
-                </p>
+              {(submitError || runStatus?.error || resultsError) && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
+                  <span>
+                    {runStatus?.status === "FAILED"
+                      ? `Backtest execution failed: ${runStatus.error || "Unknown error"}`
+                      : resultsError
+                      ? `Backtest completed, but results retrieval failed: ${resultsError}`
+                      : submitError}
+                  </span>
+                  {resultsError && runStatus?.status === "COMPLETED" && (
+                    <button
+                      type="button"
+                      disabled={resultsLoading}
+                      onClick={() => void fetchResultsForRun(runStatus.run_id)}
+                      className="rounded-lg border border-red-400/40 px-3 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-50"
+                    >
+                      {resultsLoading ? "Retrying..." : "Retry Results"}
+                    </button>
+                  )}
+                </div>
               )}
+
+              {runStatus?.status === "COMPLETED" &&
+                resultsLoading &&
+                !resultsError && (
+                  <p className="mt-3 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-sm text-blue-300">
+                    Backtest completed — loading simulation results...
+                  </p>
+                )}
             </section>
           )}
 
@@ -760,6 +951,17 @@ export default function BacktestingPage() {
               <span className="text-xs text-gray-500">
                 {results
                   ? `${results.processed_candles.toLocaleString()} M1 candles · ${results.decision_count.toLocaleString()} decisions`
+                  : runStatus?.status === "PENDING" ||
+                    runStatus?.status === "RUNNING"
+                  ? progressData?.current_timestamp
+                    ? `Simulating ${formatTimestamp(progressData.current_timestamp)}...`
+                    : "Backtest still running..."
+                  : runStatus?.status === "COMPLETED" && resultsLoading
+                  ? "Backtest completed — loading results..."
+                  : runStatus?.status === "COMPLETED" && resultsError
+                  ? "Backtest completed — results retrieval failed"
+                  : runStatus?.status === "FAILED"
+                  ? "Backtest execution failed"
                   : "No backtest results yet"}
               </span>
             </div>
@@ -769,18 +971,20 @@ export default function BacktestingPage() {
                 <p className="text-sm text-gray-400">Net Profit (Closed)</p>
                 <p
                   className={`mt-3 text-2xl font-semibold ${
-                    results
-                      ? results.performance.net_profit >= 0
+                    liveNetProfit !== null
+                      ? liveNetProfit >= 0
                         ? "text-emerald-400"
                         : "text-red-400"
                       : ""
                   }`}
                 >
-                  {results ? formatMoney(results.performance.net_profit) : "—"}
+                  {liveNetProfit !== null ? formatMoney(liveNetProfit) : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
                   {results
                     ? `${results.performance.total_return_pct.toFixed(2)}% return`
+                    : liveNetProfit !== null && liveInitialBalance
+                    ? `${((liveNetProfit / liveInitialBalance) * 100).toFixed(2)}% (in progress)`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -788,11 +992,13 @@ export default function BacktestingPage() {
               <div className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
                 <p className="text-sm text-gray-400">Win Rate</p>
                 <p className="mt-3 text-2xl font-semibold">
-                  {results ? `${results.performance.win_rate.toFixed(1)}%` : "—"}
+                  {liveWinRate !== null ? `${liveWinRate.toFixed(1)}%` : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
                   {results
                     ? `${results.performance.winning_trades}W / ${results.performance.losing_trades}L / ${results.performance.breakeven_trades}BE`
+                    : progressData
+                    ? `${progressData.winning_trades}W / ${progressData.losing_trades}L (closed)`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -809,20 +1015,22 @@ export default function BacktestingPage() {
                 <p className="mt-2 text-xs text-gray-500">
                   {results
                     ? `Gross ${formatMoney(results.performance.gross_profit)} / ${formatMoney(results.performance.gross_loss)}`
+                    : progressData
+                    ? "Finalized on completion"
                     : "Awaiting results"}
                 </p>
               </div>
 
               <div className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
-                <p className="text-sm text-gray-400">Max Drawdown</p>
+                <p className="text-sm text-gray-400">
+                  {results ? "Max Drawdown" : "Current Drawdown"}
+                </p>
                 <p className="mt-3 text-2xl font-semibold text-amber-400">
-                  {results
-                    ? formatMoney(results.performance.max_drawdown)
-                    : "—"}
+                  {liveDrawdown !== null ? formatMoney(liveDrawdown) : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
-                  {results
-                    ? `${results.performance.max_drawdown_pct.toFixed(2)}% of peak equity`
+                  {liveDrawdownPct !== null
+                    ? `${liveDrawdownPct.toFixed(2)}% of peak equity`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -830,23 +1038,27 @@ export default function BacktestingPage() {
               <div className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
                 <p className="text-sm text-gray-400">Closed Trades</p>
                 <p className="mt-3 text-2xl font-semibold">
-                  {results ? results.performance.total_trades : "—"}
+                  {liveClosedTrades !== null ? liveClosedTrades : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
                   {results
                     ? `${results.counts.open_trades} open · ${results.counts.pending_signals} pending · ${results.counts.rejected_trades} rejected`
+                    : progressData
+                    ? `${progressData.open_trades_count} open position(s)`
                     : "Awaiting results"}
                 </p>
               </div>
 
               <div className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
-                <p className="text-sm text-gray-400">Ending Balance</p>
+                <p className="text-sm text-gray-400">
+                  {results ? "Ending Balance" : "Current Balance"}
+                </p>
                 <p className="mt-3 text-2xl font-semibold">
-                  {results ? formatMoney(results.account.balance) : "—"}
+                  {liveBalance !== null ? formatMoney(liveBalance) : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
-                  {results
-                    ? `Started at ${formatMoney(results.account.initial_balance)}`
+                  {liveInitialBalance !== null && (results || progressData)
+                    ? `Started at ${formatMoney(liveInitialBalance)}`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -854,11 +1066,13 @@ export default function BacktestingPage() {
               <div className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
                 <p className="text-sm text-gray-400">Current Equity</p>
                 <p className="mt-3 text-2xl font-semibold">
-                  {results ? formatMoney(results.account.equity) : "—"}
+                  {liveEquity !== null ? formatMoney(liveEquity) : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
                   {results
                     ? `Peak ${formatMoney(results.account.peak_equity)}`
+                    : progressData
+                    ? `Max DD ${formatMoney(progressData.max_drawdown)} (${progressData.max_drawdown_pct.toFixed(2)}%)`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -867,20 +1081,20 @@ export default function BacktestingPage() {
                 <p className="text-sm text-gray-400">Unrealized P&L</p>
                 <p
                   className={`mt-3 text-2xl font-semibold ${
-                    results
-                      ? results.account.unrealized_pnl >= 0
+                    liveUnrealizedPnl !== null
+                      ? liveUnrealizedPnl >= 0
                         ? "text-emerald-400"
                         : "text-red-400"
                       : ""
                   }`}
                 >
-                  {results
-                    ? formatMoney(results.account.unrealized_pnl)
+                  {liveUnrealizedPnl !== null
+                    ? formatMoney(liveUnrealizedPnl)
                     : "—"}
                 </p>
                 <p className="mt-2 text-xs text-gray-500">
-                  {results
-                    ? `${results.counts.open_trades} open position(s)`
+                  {liveOpenTrades !== null
+                    ? `${liveOpenTrades} open position(s)`
                     : "Awaiting results"}
                 </p>
               </div>
@@ -904,8 +1118,8 @@ export default function BacktestingPage() {
               </div>
             </div>
 
-            {results && results.equity_curve.length > 0 ? (
-              <EquityChart equityCurve={results.equity_curve} />
+            {displayedEquityCurve.length > 0 ? (
+              <EquityChart equityCurve={displayedEquityCurve} />
             ) : (
               <div className="flex h-[280px] flex-col items-center justify-center rounded-lg border border-dashed border-white/10 bg-[#080d18]">
                 <p className="text-sm font-medium text-gray-300">
@@ -919,6 +1133,104 @@ export default function BacktestingPage() {
               </div>
             )}
           </section>
+
+          {/* Recent Trade Activity (Progressive Feed) */}
+          {progressData && progressData.recent_events.length > 0 && (
+            <section className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#101827]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] p-5">
+                <div>
+                  <h2 className="font-semibold">Recent Trade Activity</h2>
+                  <p className="mt-1 text-sm text-gray-400">
+                    Latest simulated entries and exits (newest first). Open
+                    entries are not counted as wins or losses until closed.
+                  </p>
+                </div>
+                <span className="text-xs text-gray-500">
+                  Showing last {progressData.recent_events.length} event(s)
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px] text-left text-xs">
+                  <thead className="border-b border-white/[0.07] bg-[#080d18]/60 text-gray-400">
+                    <tr>
+                      <th className="px-4 py-3 font-medium">Event</th>
+                      <th className="px-4 py-3 font-medium">ID</th>
+                      <th className="px-4 py-3 font-medium">Dir</th>
+                      <th className="px-4 py-3 font-medium">Vol</th>
+                      <th className="px-4 py-3 font-medium">Price</th>
+                      <th className="px-4 py-3 font-medium">Timestamp</th>
+                      <th className="px-4 py-3 font-medium">Outcome</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.05]">
+                    {[...progressData.recent_events]
+                      .reverse()
+                      .map((ev, index) => (
+                        <tr
+                          key={`${ev.trade_id}-${ev.event_type}-${index}`}
+                          className="hover:bg-white/[0.02]"
+                        >
+                          <td className="px-4 py-3">
+                            <span
+                              className={`rounded px-2 py-0.5 font-medium ${
+                                ev.event_type === "ENTRY"
+                                  ? "bg-blue-500/15 text-blue-300"
+                                  : "bg-white/10 text-gray-200"
+                              }`}
+                            >
+                              {ev.event_type === "ENTRY"
+                                ? "ENTRY (OPEN)"
+                                : `EXIT · ${ev.exit_reason ?? "CLOSED"}`}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-gray-300">
+                            {ev.trade_id}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`rounded px-2 py-0.5 font-medium ${
+                                ev.direction === "BUY"
+                                  ? "bg-emerald-500/15 text-emerald-400"
+                                  : "bg-red-500/15 text-red-400"
+                              }`}
+                            >
+                              {ev.direction}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-gray-300">
+                            {formatNumber(ev.volume, 2)}
+                          </td>
+                          <td className="px-4 py-3 text-gray-200">
+                            {formatNumber(ev.price)}
+                          </td>
+                          <td className="px-4 py-3 text-gray-400">
+                            {formatTimestamp(ev.timestamp)}
+                          </td>
+                          <td className="px-4 py-3">
+                            {ev.event_type === "ENTRY" ? (
+                              <span className="text-blue-300">Open position</span>
+                            ) : ev.realized_pnl !== null ? (
+                              <span
+                                className={`font-medium ${
+                                  ev.realized_pnl >= 0
+                                    ? "text-emerald-400"
+                                    : "text-red-400"
+                                }`}
+                              >
+                                {formatMoney(ev.realized_pnl)}
+                              </span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           {/* Trade results */}
           <section className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#101827]">

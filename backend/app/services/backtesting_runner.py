@@ -1,5 +1,6 @@
 """Asynchronous background runner and catalog for historical backtesting."""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,8 @@ from app.services.risk_manager import DEFAULT_RISK_CONFIG
 
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "backtesting"
+PROGRESS_PUBLISH_INTERVAL = 250
+MAX_RECENT_EVENTS = 50
 
 # Explicit, broker-verified symbol specifications. Never guess missing specs.
 VERIFIED_SYMBOL_SPECS: dict[str, dict[str, float]] = {
@@ -291,6 +294,7 @@ class BacktestRunner:
                 "finished_at": None,
                 "error": None,
                 "results": None,
+                "progress_snapshot": None,
                 "future": None,
             }
 
@@ -379,6 +383,9 @@ class BacktestRunner:
             replay.advance(start_dt, allow_trading=False)
 
             equity_curve: list[dict[str, Any]] = []
+            recent_events: deque[dict[str, Any]] = deque(
+                maxlen=MAX_RECENT_EVENTS
+            )
             sample_interval = max(1, total_candles // 500)
 
             for idx, candle in enumerate(tradable_m1, start=1):
@@ -389,6 +396,36 @@ class BacktestRunner:
                 step = replay.advance(decision_time)
                 exec_info = step.get("execution") or {}
                 acct = step.get("account")
+
+                for opened in exec_info.get("opened", ()):
+                    recent_events.append({
+                        "event_type": "ENTRY",
+                        "trade_id": opened["trade_id"],
+                        "symbol": opened["symbol"],
+                        "direction": opened["direction"],
+                        "price": opened["entry_price"],
+                        "stop_loss": opened["stop_loss"],
+                        "take_profit": opened["take_profit"],
+                        "volume": opened.get("volume"),
+                        "timestamp": _serialize_value(opened["entry_timestamp"]),
+                        "exit_reason": None,
+                        "realized_pnl": None,
+                    })
+
+                for closed in exec_info.get("closed", ()):
+                    recent_events.append({
+                        "event_type": "EXIT",
+                        "trade_id": closed["trade_id"],
+                        "symbol": closed["symbol"],
+                        "direction": closed["direction"],
+                        "price": closed["exit_price"],
+                        "stop_loss": closed["stop_loss"],
+                        "take_profit": closed["take_profit"],
+                        "volume": closed.get("volume"),
+                        "timestamp": _serialize_value(closed["exit_timestamp"]),
+                        "exit_reason": closed["exit_reason"],
+                        "realized_pnl": closed.get("realized_pnl"),
+                    })
 
                 has_trade_event = bool(
                     exec_info.get("opened") or exec_info.get("closed")
@@ -407,7 +444,35 @@ class BacktestRunner:
                         "drawdown_pct": acct["current_drawdown_pct"],
                     })
 
-                if idx % 250 == 0 or idx == total_candles:
+                if idx % PROGRESS_PUBLISH_INTERVAL == 0 or idx == total_candles:
+                    perf = (acct or {}).get("performance") or {}
+                    snapshot_payload = {
+                        "current_timestamp": decision_time.isoformat(),
+                        "balance": (acct or {}).get("balance"),
+                        "equity": (acct or {}).get("equity"),
+                        "unrealized_pnl": (acct or {}).get("unrealized_pnl"),
+                        "current_drawdown": (acct or {}).get(
+                            "current_drawdown"
+                        ),
+                        "current_drawdown_pct": (acct or {}).get(
+                            "current_drawdown_pct"
+                        ),
+                        "max_drawdown": (acct or {}).get("max_drawdown"),
+                        "max_drawdown_pct": (acct or {}).get(
+                            "max_drawdown_pct"
+                        ),
+                        "closed_trades": perf.get("total_trades", 0),
+                        "winning_trades": perf.get("winning_trades", 0),
+                        "losing_trades": perf.get("losing_trades", 0),
+                        "win_rate": perf.get("win_rate", 0.0),
+                        "open_trades_count": (
+                            len(replay.execution.open_trades)
+                            if replay.execution is not None
+                            else 0
+                        ),
+                        "equity_curve": list(equity_curve),
+                        "recent_events": list(recent_events),
+                    }
                     with self._lock:
                         run = self._runs[run_id]
                         run["processed_candles"] = idx
@@ -417,6 +482,7 @@ class BacktestRunner:
                         run["elapsed_seconds"] = round(
                             perf_counter() - started_perf, 3
                         )
+                        run["progress_snapshot"] = snapshot_payload
 
             exec_snapshot = (
                 replay.execution.snapshot()
@@ -527,6 +593,50 @@ class BacktestRunner:
                 )
 
             return dict(run["results"])
+
+    def get_run_progress(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BacktestNotFoundError(f"Unknown backtest run: {run_id}")
+
+            elapsed = run["elapsed_seconds"]
+            if run["status"] == "RUNNING" and run["started_perf"] is not None:
+                elapsed = round(perf_counter() - run["started_perf"], 3)
+
+            initial_balance = run["config"].get("initial_balance")
+            snap = run.get("progress_snapshot") or {
+                "current_timestamp": None,
+                "balance": initial_balance,
+                "equity": initial_balance,
+                "unrealized_pnl": 0.0,
+                "current_drawdown": 0.0,
+                "current_drawdown_pct": 0.0,
+                "max_drawdown": 0.0,
+                "max_drawdown_pct": 0.0,
+                "closed_trades": 0,
+                "winning_trades": 0,
+                "losing_trades": 0,
+                "win_rate": 0.0,
+                "open_trades_count": 0,
+                "equity_curve": [],
+                "recent_events": [],
+            }
+
+            return {
+                "run_id": run["run_id"],
+                "status": run["status"],
+                "processed_candles": run["processed_candles"],
+                "total_candles": run["total_candles"],
+                "progress_pct": run["progress_pct"],
+                "elapsed_seconds": elapsed,
+                "created_at": run["created_at"],
+                "finished_at": run["finished_at"],
+                "error": run["error"],
+                **snap,
+                "equity_curve": list(snap["equity_curve"]),
+                "recent_events": list(snap["recent_events"]),
+            }
 
     def shutdown(self, wait: bool = False) -> None:
         with self._lock:

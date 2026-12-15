@@ -550,3 +550,247 @@ def test_shutdown_transitions_pending_and_running_and_is_idempotent(tmp_path):
     # Post-shutdown submissions are rejected cleanly
     with pytest.raises(Exception, match="shutting down"):
         runner.submit_run(**submit_kwargs)
+
+
+def test_progress_endpoint_while_running_thread_safety_and_final_snapshot(tmp_path):
+    import threading
+
+    # Build 300 M1 candles on Dec 01 (plus 120 M1 / 24 M5 warm-up on Nov 30)
+    # so PROGRESS_PUBLISH_INTERVAL=250 publishes mid-run!
+    start_m1 = datetime(2026, 11, 30, 22, 0)
+    m1 = []
+    for i in range(420):
+        ts = start_m1 + timedelta(minutes=i)
+        base = 100.0 + (i % 10) * 0.1
+        high = base + 0.5
+        low = base - 0.5
+        close = base + 0.2
+        if ts == datetime(2026, 12, 1, 0, 10) or ts == datetime(2026, 12, 1, 4, 30):
+            high = 108.0
+            close = 106.0
+        m1.append({
+            "timestamp": ts,
+            "open": base,
+            "high": high,
+            "low": low,
+            "close": close,
+            "spread": 10,
+        })
+    m5 = [
+        {
+            "timestamp": start_m1 + timedelta(minutes=i * 5),
+            "open": 100.0,
+            "high": 100.6,
+            "low": 99.4,
+            "close": 100.2,
+            "spread": 10,
+        }
+        for i in range(84)
+    ]
+    _write_csv(tmp_path / "Volatility_25_Index_M1.csv", m1)
+    _write_csv(tmp_path / "Volatility_25_Index_M5.csv", m5)
+
+    published_250 = threading.Event()
+    allow_finish = threading.Event()
+
+    class PauseAfter250Strategy(ScriptedTestStrategy):
+        def __init__(self):
+            super().__init__({(1, 0, 2): "BUY", (1, 0, 20): "BUY"})
+            self.calls = 0
+
+        def evaluate(self, symbol, indicator_snapshots, strategy_snapshot, latest_closed):
+            self.calls += 1
+            res = super().evaluate(symbol, indicator_snapshots, strategy_snapshot, latest_closed)
+            if self.calls == 255:
+                published_250.set()
+                allow_finish.wait(timeout=3.0)
+            return res
+
+    registry = StrategyRegistry()
+    registry.register(PauseAfter250Strategy())
+    runner = BacktestRunner(data_directory=tmp_path, registry=registry)
+    client = _make_client_with_runner(runner)
+
+    try:
+        # Unknown run ID -> 404
+        assert client.get("/backtesting/runs/missing_id/progress").status_code == 404
+
+        create_resp = client.post(
+            "/backtesting/runs",
+            json={
+                "strategy_id": "scripted_api_test",
+                "symbol": "Volatility 25 Index",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-01",
+                "initial_balance": 10000.0,
+                "risk_per_trade": 1.0,
+                "risk_reward_ratio": 2.0,
+                "max_daily_loss": 3.0,
+                "max_open_trades": 2,
+                "max_trades_per_day": 5,
+            },
+        )
+        assert create_resp.status_code == 202
+        run_id = create_resp.json()["run_id"]
+
+        assert published_250.wait(timeout=3.0)
+
+        # Concurrent readers while RUNNING (thread-safe progress access)
+        snapshots = []
+        errors = []
+
+        def reader():
+            try:
+                for _ in range(5):
+                    snapshots.append(runner.get_run_progress(run_id))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2.0)
+        assert errors == []
+        assert len(snapshots) == 15
+
+        mid_resp = client.get(f"/backtesting/runs/{run_id}/progress")
+        assert mid_resp.status_code == 200
+        mid = mid_resp.json()
+        assert mid["status"] == "RUNNING"
+        assert mid["processed_candles"] == 250
+        assert mid["total_candles"] == 300
+        assert mid["progress_pct"] == pytest.approx(83.33, abs=0.1)
+        assert len(mid["equity_curve"]) >= 3
+        assert mid["closed_trades"] == 1
+        assert mid["winning_trades"] == 1
+        assert mid["win_rate"] == pytest.approx(100.0)
+        assert mid["open_trades_count"] == 1
+        assert [ev["event_type"] for ev in mid["recent_events"]] == ["ENTRY", "EXIT", "ENTRY"]
+        assert mid["recent_events"][1]["exit_reason"] == "TAKE_PROFIT"
+        assert mid["recent_events"][1]["realized_pnl"] > 0
+
+        allow_finish.set()
+
+        # Wait for COMPLETED and verify final progress matches results
+        deadline = time.perf_counter() + 5.0
+        final_prog = mid
+        while final_prog["status"] in ("PENDING", "RUNNING") and time.perf_counter() < deadline:
+            final_prog = client.get(f"/backtesting/runs/{run_id}/progress").json()
+            time.sleep(0.01)
+
+        assert final_prog["status"] == "COMPLETED"
+        assert final_prog["progress_pct"] == 100.0
+        assert final_prog["processed_candles"] == 300
+        assert final_prog["open_trades_count"] == 0
+        final_res = client.get(f"/backtesting/runs/{run_id}/results").json()
+        assert final_prog["balance"] == final_res["account"]["balance"]
+        assert final_prog["equity"] == final_res["account"]["equity"]
+        assert final_prog["equity_curve"] == final_res["equity_curve"]
+        assert final_prog["closed_trades"] == final_res["performance"]["total_trades"]
+    finally:
+        allow_finish.set()
+        app.dependency_overrides.clear()
+        runner.shutdown(wait=True)
+
+
+def test_progress_bounded_recent_events_and_failed_run(tmp_path):
+    from app.services.backtesting_runner import MAX_RECENT_EVENTS
+
+    # Generate 200 M1 candles on Dec 01 (after 120 M1 / 24 M5 warm-up) with oscillating swings
+    # so >60 trade events (entries + SL exits) occur, verifying MAX_RECENT_EVENTS bound.
+    start_m1 = datetime(2026, 11, 30, 22, 0)
+    m1 = []
+    signals = {}
+    for i in range(320):
+        ts = start_m1 + timedelta(minutes=i)
+        base = 100.0
+        high = 100.5
+        low = 99.5
+        if ts.date().isoformat() == "2026-12-01":
+            if i % 3 == 0:
+                signals[(ts.day, ts.hour, ts.minute)] = "BUY"
+            elif i % 3 == 1:
+                low = 95.0  # triggers SL on every open BUY
+        m1.append({
+            "timestamp": ts,
+            "open": base,
+            "high": high,
+            "low": low,
+            "close": base,
+            "spread": 0,
+        })
+    m5 = [
+        {
+            "timestamp": start_m1 + timedelta(minutes=i * 5),
+            "open": 100.0,
+            "high": 100.5,
+            "low": 99.5,
+            "close": 100.0,
+            "spread": 0,
+        }
+        for i in range(64)
+    ]
+    _write_csv(tmp_path / "Volatility_25_Index_M1.csv", m1)
+    _write_csv(tmp_path / "Volatility_25_Index_M5.csv", m5)
+
+    registry = StrategyRegistry()
+    registry.register(ScriptedTestStrategy(signals))
+    runner = BacktestRunner(data_directory=tmp_path, registry=registry)
+    client = _make_client_with_runner(runner)
+
+    try:
+        r_ok = client.post(
+            "/backtesting/runs",
+            json={
+                "strategy_id": "scripted_api_test",
+                "symbol": "Volatility 25 Index",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-01",
+                "initial_balance": 10000.0,
+                "risk_per_trade": 0.1,
+                "risk_reward_ratio": 2.0,
+                "max_daily_loss": 3.0,
+                "max_open_trades": 5,
+                "max_trades_per_day": 100,
+            },
+        )
+        run_id = r_ok.json()["run_id"]
+        deadline = time.perf_counter() + 5.0
+        prog = r_ok.json()
+        while prog["status"] in ("PENDING", "RUNNING") and time.perf_counter() < deadline:
+            prog = client.get(f"/backtesting/runs/{run_id}/progress").json()
+            time.sleep(0.01)
+
+        assert prog["status"] == "COMPLETED"
+        assert prog["closed_trades"] > 30
+        assert len(prog["recent_events"]) == MAX_RECENT_EVENTS
+        assert any(ev["exit_reason"] == "STOP_LOSS" for ev in prog["recent_events"])
+
+        # Failed run on /progress returns FAILED and error cleanly
+        r_fail = client.post(
+            "/backtesting/runs",
+            json={
+                "strategy_id": "scripted_api_test",
+                "symbol": "Volatility 25 Index",
+                "start_date": "2026-10-01",
+                "end_date": "2026-10-02",
+                "initial_balance": 10000.0,
+                "risk_per_trade": 1.0,
+                "risk_reward_ratio": 2.0,
+                "max_daily_loss": 3.0,
+                "max_open_trades": 2,
+                "max_trades_per_day": 5,
+            },
+        )
+        fail_id = r_fail.json()["run_id"]
+        deadline = time.perf_counter() + 5.0
+        fail_prog = r_fail.json()
+        while fail_prog["status"] in ("PENDING", "RUNNING") and time.perf_counter() < deadline:
+            fail_prog = client.get(f"/backtesting/runs/{fail_id}/progress").json()
+            time.sleep(0.01)
+        assert fail_prog["status"] == "FAILED"
+        assert "No M1 candles found" in (fail_prog["error"] or "")
+    finally:
+        app.dependency_overrides.clear()
+        runner.shutdown(wait=True)

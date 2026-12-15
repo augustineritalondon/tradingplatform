@@ -108,6 +108,20 @@ def read_backtesting_run_status(
         ) from exc
 
 
+@router.get("/runs/{run_id}/progress")
+def read_backtesting_run_progress(
+    run_id: str,
+    runner: BacktestRunner = Depends(get_backtest_runner),
+):
+    try:
+        return runner.get_run_progress(run_id)
+    except BacktestNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
 @router.get("/runs/{run_id}/results")
 def read_backtesting_run_results(
     run_id: str,

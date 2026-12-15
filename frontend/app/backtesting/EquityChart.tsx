@@ -9,6 +9,7 @@ import {
   LineStyle,
   createChart,
   type IChartApi,
+  type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
 
@@ -26,18 +27,20 @@ type EquityChartProps = {
 
 function toUtcTimestamp(iso: string): UTCTimestamp {
   // Backend timestamps may be naive ISO strings; treat them consistently as UTC.
-  const normalized = iso.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(iso)
-    ? iso
-    : `${iso}Z`;
+  const normalized =
+    iso.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(iso) ? iso : `${iso}Z`;
   return Math.floor(new Date(normalized).getTime() / 1000) as UTCTimestamp;
 }
 
 export default function EquityChart({ equityCurve }: EquityChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const equitySeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
+  const balanceSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
 
+  // Create chart and series once on mount.
   useEffect(() => {
-    if (!containerRef.current || equityCurve.length === 0) return;
+    if (!containerRef.current) return;
 
     const chart = createChart(containerRef.current, {
       autoSize: true,
@@ -95,7 +98,30 @@ export default function EquityChart({ equityCurve }: EquityChartProps) {
       title: "Balance",
     });
 
-    // Deduplicate identical timestamps (keep latest value) and ensure ascending order.
+    chartRef.current = chart;
+    equitySeriesRef.current = equitySeries;
+    balanceSeriesRef.current = balanceSeries;
+
+    return () => {
+      chart.remove();
+      chartRef.current = null;
+      equitySeriesRef.current = null;
+      balanceSeriesRef.current = null;
+    };
+  }, []);
+
+  // Update series data in-place as progressive or final equity points arrive.
+  useEffect(() => {
+    if (!equitySeriesRef.current || !balanceSeriesRef.current || !chartRef.current) {
+      return;
+    }
+
+    if (equityCurve.length === 0) {
+      equitySeriesRef.current.setData([]);
+      balanceSeriesRef.current.setData([]);
+      return;
+    }
+
     const byTime = new Map<UTCTimestamp, EquityCurvePoint>();
     for (const point of equityCurve) {
       const t = toUtcTimestamp(point.timestamp);
@@ -105,26 +131,20 @@ export default function EquityChart({ equityCurve }: EquityChartProps) {
     }
 
     const sortedTimes = Array.from(byTime.keys()).sort((a, b) => a - b);
-    equitySeries.setData(
+    equitySeriesRef.current.setData(
       sortedTimes.map((time) => ({
         time,
         value: byTime.get(time)!.equity,
       }))
     );
-    balanceSeries.setData(
+    balanceSeriesRef.current.setData(
       sortedTimes.map((time) => ({
         time,
         value: byTime.get(time)!.balance,
       }))
     );
 
-    chart.timeScale().fitContent();
-    chartRef.current = chart;
-
-    return () => {
-      chart.remove();
-      chartRef.current = null;
-    };
+    chartRef.current.timeScale().fitContent();
   }, [equityCurve]);
 
   return <div ref={containerRef} className="h-[300px] w-full" />;
