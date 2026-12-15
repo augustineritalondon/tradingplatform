@@ -410,6 +410,7 @@ export default function BacktestingPage() {
         if (stopPolling || !mountedRef.current || activeRunIdRef.current !== activeRunId) {
           return;
         }
+        setSubmitError(null);
         setProgressData(updated);
         setRunStatus({
           run_id: updated.run_id,
@@ -433,6 +434,9 @@ export default function BacktestingPage() {
         setSubmitError(
           err instanceof Error ? err.message : "Failed to poll backtest status"
         );
+        timerId = setTimeout(() => {
+          void pollOnce();
+        }, 2000);
       }
     };
 
