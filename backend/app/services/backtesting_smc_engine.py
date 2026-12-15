@@ -1,3 +1,6 @@
+import math
+
+
 class IncrementalSMC:
     def __init__(self, left_bars=2, right_bars=2):
         self.left_bars = left_bars
@@ -9,7 +12,10 @@ class IncrementalSMC:
         self.equal_level_pairs = set()
         self.liquidity_sweeps = []
         self.swept_equal_levels = set()
-        self.active_equal_level_indices = []
+        self.active_equal_level_indices = set()
+        self._equal_level_buckets = {}
+        self._indexed_equal_level_count = 0
+        self._indexed_equal_levels_ref = self.equal_levels
         self.order_blocks = []
         self.active_order_block_indices = []
         self.fair_value_gaps = []
@@ -19,9 +25,67 @@ class IncrementalSMC:
         self.broken_lows = set()
         self.active_swing_indices = []
         self._synced_swing_count = 0
+        self._swing_price_buckets = {}
+        self._indexed_swing_count = 0
+        self._indexed_swings_ref = self.swings
+        self._latest_swing_high = None
+        self._latest_swing_low = None
+        self._latest_synced_swing_count = 0
+        self._latest_swings_ref = self.swings
+        self._swings_by_index = {}
+        self._swings_by_index_count = 0
+        self._swings_by_index_ref = self.swings
         self._cached_inducements = []
         self._inducement_event_count = 0
         self._detected_inducement_levels = set()
+
+    def _sync_swing_price_index(self):
+        """Incrementally index swings by (type, 0.5-price-bucket).
+
+        Uses O(1) length and list-identity checks rather than rebuilding on
+        every candle; callers must not mutate existing swing elements in-place
+        without changing ``self.swings`` length or identity.
+        """
+        if (
+            self._indexed_swings_ref is not self.swings
+            or len(self.swings) < self._indexed_swing_count
+        ):
+            self._swing_price_buckets = {}
+            self._indexed_swing_count = 0
+            self._indexed_swings_ref = self.swings
+
+        if len(self.swings) > self._indexed_swing_count:
+            for pos in range(self._indexed_swing_count, len(self.swings)):
+                swing = self.swings[pos]
+                bucket = math.floor(float(swing["price"]) / 0.5)
+                key = (swing["type"], bucket)
+                self._swing_price_buckets.setdefault(key, []).append(pos)
+            self._indexed_swing_count = len(self.swings)
+
+    def _sync_equal_level_price_index(self):
+        if (
+            self._indexed_equal_levels_ref is not self.equal_levels
+            or len(self.equal_levels) < self._indexed_equal_level_count
+        ):
+            self._equal_level_buckets = {}
+            self.active_equal_level_indices = set()
+            self._indexed_equal_level_count = 0
+            self._indexed_equal_levels_ref = self.equal_levels
+
+        if len(self.equal_levels) > self._indexed_equal_level_count:
+            for level_index in range(
+                self._indexed_equal_level_count, len(self.equal_levels)
+            ):
+                if level_index in self.swept_equal_levels:
+                    continue
+                level = self.equal_levels[level_index]
+                bucket = math.floor(float(level["price"]) / 0.5)
+                key = (level["type"], bucket)
+                self._equal_level_buckets.setdefault(key, []).append(
+                    level_index
+                )
+                self.active_equal_level_indices.add(level_index)
+            self._indexed_equal_level_count = len(self.equal_levels)
 
     def _sync_active_swings(self):
         if len(self.swings) < self._synced_swing_count:
@@ -156,15 +220,31 @@ class IncrementalSMC:
             newly_confirmed.append(swing_low)
 
         # Equal levels become available only when the newer swing is confirmed.
+        self._sync_swing_price_index()
         for new_swing in newly_confirmed:
-            for previous_swing in self.swings:
+            swing_type = new_swing["type"]
+            new_price = new_swing["price"]
+            center_bucket = math.floor(float(new_price) / 0.5)
+            candidate_positions = []
+            for bucket_offset in (-1, 0, 1):
+                bucket_key = (swing_type, center_bucket + bucket_offset)
+                if bucket_key in self._swing_price_buckets:
+                    candidate_positions.extend(
+                        self._swing_price_buckets[bucket_key]
+                    )
+
+            if len(candidate_positions) > 1:
+                candidate_positions.sort()
+
+            for pos in candidate_positions:
+                previous_swing = self.swings[pos]
                 if previous_swing is new_swing:
                     continue
-                if previous_swing["type"] != new_swing["type"]:
+                if previous_swing["type"] != swing_type:
                     continue
                 if previous_swing["confirmation_index"] >= current_index:
                     continue
-                if abs(previous_swing["price"] - new_swing["price"]) > 0.5:
+                if abs(previous_swing["price"] - new_price) > 0.5:
                     continue
 
                 pair = tuple(sorted((
@@ -177,60 +257,115 @@ class IncrementalSMC:
                 self.equal_level_pairs.add(pair)
                 level_type = (
                     "EQUAL_HIGH"
-                    if new_swing["type"] == "HIGH"
+                    if swing_type == "HIGH"
                     else "EQUAL_LOW"
                 )
-                self.equal_levels.append({
+                level_index = len(self.equal_levels)
+                level = {
                     "type": level_type,
                     "price": (
-                        previous_swing["price"] + new_swing["price"]
+                        previous_swing["price"] + new_price
                     ) / 2,
                     "swing_indices": list(pair),
                     "formation_index": current_index,
-                })
-                self.active_equal_level_indices.append(
-                    len(self.equal_levels) - 1
-                )
+                }
+                self.equal_levels.append(level)
+                bucket = math.floor(float(level["price"]) / 0.5)
+                self._equal_level_buckets.setdefault(
+                    (level_type, bucket), []
+                ).append(level_index)
+                self.active_equal_level_indices.add(level_index)
+                self._indexed_equal_level_count = len(self.equal_levels)
 
         # Detect sweeps only against pools formed on earlier candles.
         candle_high = float(candle["high"])
         candle_low = float(candle["low"])
         candle_close = float(candle["close"])
 
-        write_index = 0
+        self._sync_equal_level_price_index()
+        swept_hits = []
 
-        for level_index in self.active_equal_level_indices:
-            level = self.equal_levels[level_index]
+        if candle_high > candle_close and self._equal_level_buckets:
+            min_bucket = math.floor(candle_close / 0.5)
+            max_bucket = math.floor(candle_high / 0.5)
+            for bucket in range(min_bucket, max_bucket + 1):
+                bucket_key = ("EQUAL_HIGH", bucket)
+                level_indices = self._equal_level_buckets.get(bucket_key)
+                if not level_indices:
+                    continue
+                remaining = []
+                for level_index in level_indices:
+                    if level_index in self.swept_equal_levels:
+                        continue
+                    level = self.equal_levels[level_index]
+                    if current_index <= level["formation_index"]:
+                        remaining.append(level_index)
+                        continue
+                    price = level["price"]
+                    if candle_high > price and candle_close < price:
+                        swept_hits.append((
+                            level_index,
+                            {
+                                "type": "BEARISH",
+                                "price": price,
+                                "level_formation_index": level["formation_index"],
+                                "sweep_index": current_index,
+                                "timestamp": candle["timestamp"],
+                            },
+                        ))
+                        self.swept_equal_levels.add(level_index)
+                        self.active_equal_level_indices.discard(level_index)
+                    else:
+                        remaining.append(level_index)
+                if remaining:
+                    if len(remaining) != len(level_indices):
+                        self._equal_level_buckets[bucket_key] = remaining
+                else:
+                    del self._equal_level_buckets[bucket_key]
 
-            if current_index <= level["formation_index"]:
-                self.active_equal_level_indices[write_index] = level_index
-                write_index += 1
-                continue
+        if candle_low < candle_close and self._equal_level_buckets:
+            min_bucket = math.floor(candle_low / 0.5)
+            max_bucket = math.floor(candle_close / 0.5)
+            for bucket in range(min_bucket, max_bucket + 1):
+                bucket_key = ("EQUAL_LOW", bucket)
+                level_indices = self._equal_level_buckets.get(bucket_key)
+                if not level_indices:
+                    continue
+                remaining = []
+                for level_index in level_indices:
+                    if level_index in self.swept_equal_levels:
+                        continue
+                    level = self.equal_levels[level_index]
+                    if current_index <= level["formation_index"]:
+                        remaining.append(level_index)
+                        continue
+                    price = level["price"]
+                    if candle_low < price and candle_close > price:
+                        swept_hits.append((
+                            level_index,
+                            {
+                                "type": "BULLISH",
+                                "price": price,
+                                "level_formation_index": level["formation_index"],
+                                "sweep_index": current_index,
+                                "timestamp": candle["timestamp"],
+                            },
+                        ))
+                        self.swept_equal_levels.add(level_index)
+                        self.active_equal_level_indices.discard(level_index)
+                    else:
+                        remaining.append(level_index)
+                if remaining:
+                    if len(remaining) != len(level_indices):
+                        self._equal_level_buckets[bucket_key] = remaining
+                else:
+                    del self._equal_level_buckets[bucket_key]
 
-            price = level["price"]
-            sweep_type = None
-
-            if level["type"] == "EQUAL_HIGH":
-                if candle_high > price and candle_close < price:
-                    sweep_type = "BEARISH"
-            elif level["type"] == "EQUAL_LOW":
-                if candle_low < price and candle_close > price:
-                    sweep_type = "BULLISH"
-
-            if sweep_type:
-                self.liquidity_sweeps.append({
-                    "type": sweep_type,
-                    "price": price,
-                    "level_formation_index": level["formation_index"],
-                    "sweep_index": current_index,
-                    "timestamp": candle["timestamp"],
-                })
-                self.swept_equal_levels.add(level_index)
-            else:
-                self.active_equal_level_indices[write_index] = level_index
-                write_index += 1
-
-        del self.active_equal_level_indices[write_index:]
+        if swept_hits:
+            if len(swept_hits) > 1:
+                swept_hits.sort(key=lambda item: item[0])
+            for _, sweep_event in swept_hits:
+                self.liquidity_sweeps.append(sweep_event)
 
         # Track order-block mitigation only after BOS formation.
         active_ob_write = 0
@@ -418,97 +553,140 @@ class IncrementalSMC:
                     self.active_order_block_indices.append(len(self.order_blocks) - 1)
                     break
 
-    def snapshot(self):
-        confirmed_highs = [
-            swing for swing in self.swings if swing["type"] == "HIGH"
-        ]
-        confirmed_lows = [
-            swing for swing in self.swings if swing["type"] == "LOW"
-        ]
+    def _sync_latest_swings(self):
+        if (
+            self._latest_swings_ref is not self.swings
+            or len(self.swings) < self._latest_synced_swing_count
+        ):
+            self._latest_swing_high = None
+            self._latest_swing_low = None
+            self._latest_synced_swing_count = 0
+            self._latest_swings_ref = self.swings
 
-        premium_discount = None
-        if confirmed_highs and confirmed_lows:
-            swing_high = max(
-                confirmed_highs, key=lambda item: item["confirmation_index"]
-            )
-            swing_low = max(
-                confirmed_lows, key=lambda item: item["confirmation_index"]
-            )
-            high = swing_high["price"]
-            low = swing_low["price"]
+        if len(self.swings) > self._latest_synced_swing_count:
+            for swing in self.swings[self._latest_synced_swing_count:]:
+                if swing["type"] == "HIGH":
+                    if (
+                        self._latest_swing_high is None
+                        or swing["confirmation_index"]
+                        > self._latest_swing_high["confirmation_index"]
+                    ):
+                        self._latest_swing_high = swing
+                elif swing["type"] == "LOW":
+                    if (
+                        self._latest_swing_low is None
+                        or swing["confirmation_index"]
+                        > self._latest_swing_low["confirmation_index"]
+                    ):
+                        self._latest_swing_low = swing
+            self._latest_synced_swing_count = len(self.swings)
 
-            if high > low:
-                premium_discount = {
-                    "swing_high": high,
-                    "swing_low": low,
-                    "equilibrium": (high + low) / 2,
-                }
+    def get_premium_discount(self):
+        self._sync_latest_swings()
+        if self._latest_swing_high is None or self._latest_swing_low is None:
+            return None
 
+        high = self._latest_swing_high["price"]
+        low = self._latest_swing_low["price"]
+        if high > low:
+            return {
+                "swing_high": high,
+                "swing_low": low,
+                "equilibrium": (high + low) / 2,
+            }
+        return None
+
+    def _sync_swings_by_index(self):
+        if (
+            self._swings_by_index_ref is not self.swings
+            or len(self.swings) < self._swings_by_index_count
+        ):
+            self._swings_by_index = {}
+            self._swings_by_index_count = 0
+            self._swings_by_index_ref = self.swings
+
+        if len(self.swings) > self._swings_by_index_count:
+            for swing in self.swings[self._swings_by_index_count:]:
+                self._swings_by_index.setdefault(swing["index"], []).append(
+                    swing
+                )
+            self._swings_by_index_count = len(self.swings)
+
+    def _update_inducements(self):
         if len(self.structure_events) < self._inducement_event_count:
             self._cached_inducements = []
             self._inducement_event_count = 0
             self._detected_inducement_levels = set()
 
-        for event in self.structure_events[self._inducement_event_count:]:
+        new_events = self.structure_events[self._inducement_event_count:]
+        if not new_events:
+            return
+
+        self._sync_swings_by_index()
+
+        for event in new_events:
             direction = event["direction"]
             break_index = event["break_index"]
-
             required_type = "LOW" if direction == "BULLISH" else "HIGH"
 
-            candidates = sorted(
-                [
-                    swing for swing in self.swings
-                    if swing["type"] == required_type
-                    and swing["index"] < break_index
-                    and swing["confirmation_index"] < break_index
-                    and swing["index"] >= break_index - 20
-                ],
-                key=lambda item: item["index"],
-                reverse=True,
-            )
-
-            for swing in candidates:
-                key = (direction, swing["index"])
-                if key in self._detected_inducement_levels:
+            min_swing_index = max(0, break_index - 20)
+            for idx in range(break_index - 1, min_swing_index - 1, -1):
+                swings_at_idx = self._swings_by_index.get(idx)
+                if not swings_at_idx:
                     continue
 
-                level = float(swing["price"])
+                for swing in swings_at_idx:
+                    if swing["type"] != required_type:
+                        continue
+                    if swing["confirmation_index"] >= break_index:
+                        continue
 
-                for i in range(swing["confirmation_index"] + 1, break_index):
-                    candle = self.candles[i]
-                    high = float(candle["high"])
-                    low = float(candle["low"])
-                    close = float(candle["close"])
+                    key = (direction, swing["index"])
+                    if key in self._detected_inducement_levels:
+                        continue
 
-                    swept = (
-                        low < level and close > level
-                        if direction == "BULLISH"
-                        else high > level and close < level
-                    )
+                    level = float(swing["price"])
+                    for i in range(swing["confirmation_index"] + 1, break_index):
+                        candle = self.candles[i]
+                        high = float(candle["high"])
+                        low = float(candle["low"])
+                        close = float(candle["close"])
 
-                    if swept:
-                        self._cached_inducements.append({
-                            "type": "INDUCEMENT",
-                            "direction": direction,
-                            "liquidity_level": level,
-                            "swing_index": swing["index"],
-                            "sweep_index": i,
-                            "break_index": break_index,
-                            "timestamp": candle["timestamp"],
-                        })
-                        self._detected_inducement_levels.add(key)
-                        break
+                        swept = (
+                            low < level and close > level
+                            if direction == "BULLISH"
+                            else high > level and close < level
+                        )
+
+                        if swept:
+                            self._cached_inducements.append({
+                                "type": "INDUCEMENT",
+                                "direction": direction,
+                                "liquidity_level": level,
+                                "swing_index": swing["index"],
+                                "sweep_index": i,
+                                "break_index": break_index,
+                                "timestamp": candle["timestamp"],
+                            })
+                            self._detected_inducement_levels.add(key)
+                            break
 
         self._inducement_event_count = len(self.structure_events)
 
-        return {
+    def snapshot(self, include_equal_levels: bool = True):
+        premium_discount = self.get_premium_discount()
+        self._update_inducements()
+
+        payload = {
             "inducements": list(self._cached_inducements),
             "premium_discount": premium_discount,
             "swings": list(self.swings),
             "structure_events": list(self.structure_events),
             "current_structure": self.current_structure,
-            "equal_levels": list(self.equal_levels),
             "liquidity_sweeps": list(self.liquidity_sweeps),
             "order_blocks": list(self.order_blocks),
             "fair_value_gaps": list(self.fair_value_gaps),
         }
+        if include_equal_levels:
+            payload["equal_levels"] = list(self.equal_levels)
+        return payload

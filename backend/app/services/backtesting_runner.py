@@ -1,0 +1,551 @@
+"""Asynchronous background runner and catalog for historical backtesting."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import threading
+from time import perf_counter
+from typing import Any
+from uuid import uuid4
+
+from app.services.backtesting_account import (
+    BacktestAccountConfig,
+    BacktestSymbolSpec,
+)
+from app.services.backtesting_data import TIMEFRAMES, load_historical_candles
+from app.services.backtesting_replay import BacktestingReplay
+from app.services.backtesting_strategy import (
+    BacktestExecutionConfig,
+    DEFAULT_STRATEGY_REGISTRY,
+    StrategyRegistry,
+)
+from app.services.risk_manager import DEFAULT_RISK_CONFIG
+
+
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "backtesting"
+
+# Explicit, broker-verified symbol specifications. Never guess missing specs.
+VERIFIED_SYMBOL_SPECS: dict[str, dict[str, float]] = {
+    "Volatility 25 Index": {
+        "point_size": 0.001,
+        "tick_size": 0.001,
+        "tick_value": 0.001,
+        "min_volume": 0.50,
+        "max_volume": 400.0,
+        "volume_step": 0.01,
+    },
+}
+
+STRATEGY_DISPLAY_NAMES: dict[str, str] = {
+    "smc": "Multi-Timeframe SMC",
+}
+
+
+class BacktestNotFoundError(KeyError):
+    """Raised when a requested backtest run ID does not exist."""
+
+
+class BacktestCapacityError(RuntimeError):
+    """Raised when the maximum number of concurrent backtest runs is reached."""
+
+
+class BacktestNotReadyError(RuntimeError):
+    """Raised when results are requested for an incomplete or failed run."""
+
+    def __init__(self, message: str, *, status: str, error: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.error = error
+
+
+def _serialize_value(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(v) for v in value]
+    return value
+
+
+def get_backtesting_metadata(
+    *,
+    data_directory: Path | None = None,
+    registry: StrategyRegistry | None = None,
+) -> dict[str, Any]:
+    """Return registered strategies, available datasets, and verified specs."""
+    active_dir = data_directory or DEFAULT_DATA_DIR
+    active_registry = registry or DEFAULT_STRATEGY_REGISTRY
+
+    strategies = []
+    for strategy_id in active_registry.list_ids():
+        strategy = active_registry.get(strategy_id)
+        strategies.append({
+            "strategy_id": strategy.strategy_id,
+            "display_name": STRATEGY_DISPLAY_NAMES.get(
+                strategy.strategy_id, strategy.strategy_id
+            ),
+            "required_timeframes": list(strategy.required_timeframes),
+            "decision_timeframe": strategy.decision_timeframe,
+        })
+
+    instruments = []
+    for symbol, spec in sorted(VERIFIED_SYMBOL_SPECS.items()):
+        available_timeframes = []
+        timeframe_bounds: dict[str, dict[str, str | int | None]] = {}
+        for tf in TIMEFRAMES:
+            csv_path = active_dir / f"{symbol.replace(' ', '_')}_{tf}.csv"
+            if not csv_path.is_file():
+                continue
+            loaded = load_historical_candles(active_dir, symbol, tf)
+            if loaded["valid_count"] <= 0:
+                continue
+            available_timeframes.append(tf)
+            timeframe_bounds[tf] = {
+                "candles": loaded["valid_count"],
+                "start": loaded["start"].isoformat() if loaded["start"] else None,
+                "end": loaded["end"].isoformat() if loaded["end"] else None,
+            }
+
+        if "M1" not in available_timeframes:
+            continue
+
+        instruments.append({
+            "symbol": symbol,
+            "timeframes": available_timeframes,
+            "date_bounds": {
+                "start": timeframe_bounds["M1"]["start"],
+                "end": timeframe_bounds["M1"]["end"],
+            },
+            "timeframe_bounds": timeframe_bounds,
+            "symbol_spec": dict(spec),
+        })
+
+    return {
+        "strategies": strategies,
+        "instruments": instruments,
+        "risk_defaults": {
+            "initial_balance": 10000.0,
+            "commission_per_lot": 0.0,
+            **DEFAULT_RISK_CONFIG,
+        },
+        "risk_constraints": {
+            "risk_per_trade": {"min": 0.01, "max": 1.0},
+            "risk_reward_ratio": {"min": 0.1},
+            "max_daily_loss": {"min": 0.01, "max": 3.0},
+            "max_open_trades": {"min": 1, "type": "int"},
+            "max_trades_per_day": {"min": 1, "type": "int"},
+            "initial_balance": {"gt": 0},
+            "commission_per_lot": {"min": 0.0},
+        },
+    }
+
+
+class BacktestRunner:
+    """Manages bounded background execution of historical backtests."""
+
+    def __init__(
+        self,
+        *,
+        data_directory: Path | None = None,
+        registry: StrategyRegistry | None = None,
+        max_concurrent_runs: int = 2,
+        max_retained_runs: int = 20,
+    ) -> None:
+        if max_concurrent_runs < 1:
+            raise ValueError("max_concurrent_runs must be at least 1")
+        if max_retained_runs < 1:
+            raise ValueError("max_retained_runs must be at least 1")
+
+        self.data_directory = data_directory or DEFAULT_DATA_DIR
+        self.registry = registry or DEFAULT_STRATEGY_REGISTRY
+        self.max_concurrent_runs = max_concurrent_runs
+        self.max_retained_runs = max_retained_runs
+
+        self._lock = threading.Lock()
+        self._runs: dict[str, dict[str, Any]] = {}
+        self._shutdown_event = threading.Event()
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_concurrent_runs,
+            thread_name_prefix="backtest-worker",
+        )
+
+    def submit_run(
+        self,
+        *,
+        strategy_id: str,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        initial_balance: float,
+        risk_per_trade: float,
+        risk_reward_ratio: float,
+        max_daily_loss: float,
+        max_open_trades: int,
+        max_trades_per_day: int,
+        commission_per_lot: float = 0.0,
+    ) -> dict[str, Any]:
+        if self._shutdown_event.is_set():
+            raise BacktestCapacityError("Backtesting runner is shutting down")
+
+        if start_date > end_date:
+            raise ValueError("start_date must be on or before end_date")
+
+        # Validate strategy via registry.
+        try:
+            strategy = self.registry.get(strategy_id)
+        except (KeyError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+
+        # Validate symbol against verified specifications and available CSVs.
+        if symbol not in VERIFIED_SYMBOL_SPECS:
+            raise ValueError(
+                f"Unsupported or unverified backtesting symbol: '{symbol}'"
+            )
+
+        required_tfs = tuple(dict.fromkeys(("M1", *strategy.required_timeframes)))
+        for tf in required_tfs:
+            csv_path = self.data_directory / f"{symbol.replace(' ', '_')}_{tf}.csv"
+            if not csv_path.is_file():
+                raise ValueError(
+                    f"Missing historical dataset for {symbol} ({tf})"
+                )
+
+        spec_dict = VERIFIED_SYMBOL_SPECS[symbol]
+        symbol_spec = BacktestSymbolSpec(
+            tick_size=spec_dict["tick_size"],
+            tick_value=spec_dict["tick_value"],
+            min_volume=spec_dict["min_volume"],
+            max_volume=spec_dict["max_volume"],
+            volume_step=spec_dict["volume_step"],
+            commission_per_lot=commission_per_lot,
+        )
+        risk_config = {
+            "risk_per_trade": risk_per_trade,
+            "risk_reward_ratio": risk_reward_ratio,
+            "max_daily_loss": max_daily_loss,
+            "max_open_trades": max_open_trades,
+            "max_trades_per_day": max_trades_per_day,
+        }
+        account_config = BacktestAccountConfig(
+            initial_balance=initial_balance,
+            symbol_spec=symbol_spec,
+            risk_config=risk_config,
+        )
+        execution_config = BacktestExecutionConfig(
+            point_size=spec_dict["point_size"],
+            risk_reward_ratio=risk_reward_ratio,
+        )
+
+        run_id = uuid4().hex[:12]
+        config_payload = {
+            "strategy_id": strategy.strategy_id,
+            "symbol": symbol,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "initial_balance": float(initial_balance),
+            "commission_per_lot": float(commission_per_lot),
+            "risk_config": dict(risk_config),
+            "symbol_spec": dict(spec_dict),
+        }
+
+        with self._lock:
+            if self._shutdown_event.is_set():
+                raise BacktestCapacityError("Backtesting runner is shutting down")
+
+            active_count = sum(
+                1
+                for r in self._runs.values()
+                if r["status"] in ("PENDING", "RUNNING")
+            )
+            if active_count >= self.max_concurrent_runs:
+                raise BacktestCapacityError(
+                    f"Maximum concurrent backtest runs ({self.max_concurrent_runs}) reached"
+                )
+
+            while len(self._runs) >= self.max_retained_runs:
+                evict_id = next(
+                    (
+                        rid
+                        for rid, r in self._runs.items()
+                        if r["status"] in ("COMPLETED", "FAILED")
+                    ),
+                    None,
+                )
+                if evict_id is None:
+                    raise BacktestCapacityError(
+                        f"Maximum retained backtest runs ({self.max_retained_runs}) reached"
+                    )
+                del self._runs[evict_id]
+
+            self._runs[run_id] = {
+                "run_id": run_id,
+                "status": "PENDING",
+                "config": config_payload,
+                "processed_candles": 0,
+                "total_candles": 0,
+                "progress_pct": 0.0,
+                "elapsed_seconds": 0.0,
+                "started_perf": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "error": None,
+                "results": None,
+                "future": None,
+            }
+
+            try:
+                future = self._executor.submit(
+                    self._execute_run,
+                    run_id,
+                    strategy_id=strategy.strategy_id,
+                    required_tfs=required_tfs,
+                    symbol=symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    execution_config=execution_config,
+                    account_config=account_config,
+                    config_payload=config_payload,
+                )
+                self._runs[run_id]["future"] = future
+            except Exception as exc:
+                self._runs.pop(run_id, None)
+                raise BacktestCapacityError("Failed to schedule backtest run") from exc
+
+        return self.get_run_status(run_id)
+
+    def _execute_run(
+        self,
+        run_id: str,
+        *,
+        strategy_id: str,
+        required_tfs: tuple[str, ...],
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        execution_config: BacktestExecutionConfig,
+        account_config: BacktestAccountConfig,
+        config_payload: dict[str, Any],
+    ) -> None:
+        started_perf = perf_counter()
+        with self._lock:
+            run = self._runs[run_id]
+            run["status"] = "RUNNING"
+            run["started_perf"] = started_perf
+
+        try:
+            if self._shutdown_event.is_set():
+                raise RuntimeError("Backtest cancelled during shutdown")
+
+            start_dt = datetime.combine(start_date, time.min)
+            end_exclusive = datetime.combine(
+                end_date + timedelta(days=1), time.min
+            )
+
+            bounded_data: dict[str, list[dict[str, Any]]] = {}
+            for tf in required_tfs:
+                loaded = load_historical_candles(self.data_directory, symbol, tf)
+                bounded_data[tf] = [
+                    c
+                    for c in loaded["candles"]
+                    if c["timestamp"] < end_exclusive
+                ]
+
+            tradable_m1 = [
+                c
+                for c in bounded_data["M1"]
+                if start_dt <= c["timestamp"] < end_exclusive
+            ]
+            if not tradable_m1:
+                raise ValueError(
+                    f"No M1 candles found for {symbol} between "
+                    f"{start_date.isoformat()} and {end_date.isoformat()}"
+                )
+
+            total_candles = len(tradable_m1)
+            with self._lock:
+                self._runs[run_id]["total_candles"] = total_candles
+
+            replay = BacktestingReplay(
+                timeframe_data=bounded_data,
+                symbol=symbol,
+                strategy=strategy_id,
+                registry=self.registry,
+                execution_config=execution_config,
+                account_config=account_config,
+            )
+
+            # Warm up pre-start historical candles without generating signals or trades.
+            replay.advance(start_dt, allow_trading=False)
+
+            equity_curve: list[dict[str, Any]] = []
+            sample_interval = max(1, total_candles // 500)
+
+            for idx, candle in enumerate(tradable_m1, start=1):
+                if self._shutdown_event.is_set():
+                    raise RuntimeError("Backtest cancelled during shutdown")
+
+                decision_time = candle["timestamp"] + timedelta(minutes=1)
+                step = replay.advance(decision_time)
+                exec_info = step.get("execution") or {}
+                acct = step.get("account")
+
+                has_trade_event = bool(
+                    exec_info.get("opened") or exec_info.get("closed")
+                )
+                if acct is not None and (
+                    idx == 1
+                    or idx == total_candles
+                    or idx % sample_interval == 0
+                    or has_trade_event
+                ):
+                    equity_curve.append({
+                        "timestamp": decision_time.isoformat(),
+                        "balance": acct["balance"],
+                        "equity": acct["equity"],
+                        "unrealized_pnl": acct["unrealized_pnl"],
+                        "drawdown_pct": acct["current_drawdown_pct"],
+                    })
+
+                if idx % 250 == 0 or idx == total_candles:
+                    with self._lock:
+                        run = self._runs[run_id]
+                        run["processed_candles"] = idx
+                        run["progress_pct"] = round(
+                            (idx / total_candles) * 100.0, 2
+                        )
+                        run["elapsed_seconds"] = round(
+                            perf_counter() - started_perf, 3
+                        )
+
+            exec_snapshot = (
+                replay.execution.snapshot()
+                if replay.execution is not None
+                else {}
+            )
+            account_snapshot = exec_snapshot.get("account") or {}
+            performance = replay.get_performance_summary() or {}
+
+            closed_trades = _serialize_value(
+                exec_snapshot.get("closed_trades", [])
+            )
+            open_trades = _serialize_value(
+                exec_snapshot.get("open_trades", [])
+            )
+            pending_signals = _serialize_value(
+                exec_snapshot.get("pending", [])
+            )
+            rejected_trades = _serialize_value(
+                exec_snapshot.get("rejected_trades", [])
+            )
+
+            elapsed_total = round(perf_counter() - started_perf, 3)
+            results_payload = {
+                "mode": "HISTORICAL_SIMULATION",
+                "run_id": run_id,
+                "config": config_payload,
+                "decision_count": replay.decision_count,
+                "processed_candles": total_candles,
+                "elapsed_seconds": elapsed_total,
+                "performance": _serialize_value(performance),
+                "account": {
+                    "initial_balance": account_snapshot.get("initial_balance"),
+                    "balance": account_snapshot.get("balance"),
+                    "equity": account_snapshot.get("equity"),
+                    "unrealized_pnl": account_snapshot.get("unrealized_pnl"),
+                    "peak_equity": account_snapshot.get("peak_equity"),
+                    "max_drawdown": account_snapshot.get("max_drawdown"),
+                    "max_drawdown_pct": account_snapshot.get("max_drawdown_pct"),
+                },
+                "counts": {
+                    "closed_trades": len(closed_trades),
+                    "open_trades": len(open_trades),
+                    "pending_signals": len(pending_signals),
+                    "rejected_trades": len(rejected_trades),
+                },
+                "closed_trades": closed_trades,
+                "open_trades": open_trades,
+                "pending_signals": pending_signals,
+                "rejected_trades": rejected_trades,
+                "equity_curve": equity_curve,
+            }
+
+            with self._lock:
+                run = self._runs[run_id]
+                run["status"] = "COMPLETED"
+                run["processed_candles"] = total_candles
+                run["progress_pct"] = 100.0
+                run["elapsed_seconds"] = elapsed_total
+                run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                run["results"] = results_payload
+
+        except Exception as exc:
+            elapsed_total = round(perf_counter() - started_perf, 3)
+            with self._lock:
+                run = self._runs[run_id]
+                run["status"] = "FAILED"
+                run["elapsed_seconds"] = elapsed_total
+                run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                run["error"] = str(exc) or exc.__class__.__name__
+
+    def get_run_status(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BacktestNotFoundError(f"Unknown backtest run: {run_id}")
+
+            elapsed = run["elapsed_seconds"]
+            if run["status"] == "RUNNING" and run["started_perf"] is not None:
+                elapsed = round(perf_counter() - run["started_perf"], 3)
+
+            return {
+                "run_id": run["run_id"],
+                "status": run["status"],
+                "config": dict(run["config"]),
+                "processed_candles": run["processed_candles"],
+                "total_candles": run["total_candles"],
+                "progress_pct": run["progress_pct"],
+                "elapsed_seconds": elapsed,
+                "created_at": run["created_at"],
+                "finished_at": run["finished_at"],
+                "error": run["error"],
+            }
+
+    def get_run_results(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BacktestNotFoundError(f"Unknown backtest run: {run_id}")
+
+            status = run["status"]
+            if status != "COMPLETED":
+                raise BacktestNotReadyError(
+                    run["error"]
+                    or f"Backtest run '{run_id}' is {status}",
+                    status=status,
+                    error=run["error"],
+                )
+
+            return dict(run["results"])
+
+    def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            self._shutdown_event.set()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for run in self._runs.values():
+                if run["status"] == "PENDING":
+                    future = run.get("future")
+                    if future is not None and future.cancel():
+                        run["status"] = "FAILED"
+                        run["finished_at"] = now_iso
+                        run["error"] = "Backtest cancelled during shutdown"
+
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for run in self._runs.values():
+                if run["status"] == "PENDING":
+                    run["status"] = "FAILED"
+                    run["finished_at"] = now_iso
+                    run["error"] = "Backtest cancelled during shutdown"

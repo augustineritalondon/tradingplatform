@@ -1,7 +1,7 @@
 from typing import Any
 
 from app.services.backtesting_smc_engine import IncrementalSMC
-from app.services.backtesting_smc_adapter import adapt_smc_snapshot
+from app.services.backtesting_smc_adapter import IncrementalSMCAdapter
 
 
 class BacktestingSMCReplay:
@@ -9,6 +9,10 @@ class BacktestingSMCReplay:
         self.engines = {
             timeframe: IncrementalSMC()
             for timeframe in timeframes
+        }
+        self._adapters = {
+            timeframe: IncrementalSMCAdapter(engine)
+            for timeframe, engine in self.engines.items()
         }
         self.candles = {
             timeframe: []
@@ -27,15 +31,15 @@ class BacktestingSMCReplay:
             if not candles:
                 continue
 
+            engine = self.engines[timeframe]
+            tf_candles = self.candles[timeframe]
             for candle in candles:
-                self.engines[timeframe].update(candle)
-                self.candles[timeframe].append(candle)
+                engine.update(candle)
+                tf_candles.append(candle)
 
-            raw_snapshot = self.engines[timeframe].snapshot()
-            self.snapshots[timeframe] = adapt_smc_snapshot(
-                raw_snapshot,
-                self.candles[timeframe],
-            )
+            self.snapshots[timeframe] = self._adapters[
+                timeframe
+            ].build_snapshot(tf_candles)
 
         return dict(self.snapshots)
 

@@ -805,3 +805,185 @@ def test_pending_signal_at_exact_candle_open_fills_on_that_candle_and_preserves_
     assert len(ev2["opened"]) == 1
     assert ev2["opened"][0]["signal_timestamp"] == ts_1001_30
     assert ev2["opened"][0]["entry_timestamp"] == ts_1002_00
+
+
+def test_smc_capture_trade_context_isolates_deferred_and_multiple_signals():
+    config = BacktestExecutionConfig(point_size=0.001, risk_reward_ratio=2.0)
+    smc_strategy = SMCStrategy()
+    sim = BacktestingExecutionSimulator(config)
+
+    live_swings_m5 = [
+        {"type": "LOW", "price": 95.0, "index": 2, "confirmation_index": 4, "timestamp": "2"}
+    ]
+    live_strategy_snapshot = {
+        "M1": {"swings": [{"type": "LOW", "price": 99.0}], "equal_levels": [{"price": 99.0}] * 100},
+        "M5": {"swings": live_swings_m5, "equal_levels": [{"price": 95.0}] * 50},
+        "M15": {"swings": []},
+        "H1": {"swings": []},
+        "H4": {"swings": []},
+    }
+    live_indicators = {
+        "M1": {"atr": 0.2},
+        "M5": {"atr": 1.0},
+    }
+    live_signal = {"trade_signal": "BUY"}
+
+    # Capture Signal 1 at 10:01:30 (will be deferred past 10:01:00).
+    sig1, ind1, st1 = smc_strategy.capture_trade_context(
+        signal=live_signal,
+        indicator_snapshots=live_indicators,
+        strategy_snapshot=live_strategy_snapshot,
+    )
+    assert set(st1.keys()) == {"M5"}
+    assert set(st1["M5"].keys()) == {"swings"}
+    assert isinstance(st1["M5"]["swings"], tuple)
+    assert set(ind1.keys()) == {"M5"}
+
+    ts_deferred = datetime(2026, 12, 1, 10, 1, 30)
+    sim.queue_signal(
+        strategy_id="smc",
+        symbol="Volatility 25 Index",
+        signal_timestamp=ts_deferred,
+        signal=sig1,
+        indicator_snapshots=ind1,
+        strategy_snapshot=st1,
+        pre_captured=True,
+    )
+
+    # Mutate live state in-place before Signal 2 is captured at 10:01:00.
+    live_swings_m5[0]["price"] = 99.5
+    live_swings_m5.append(
+        {"type": "LOW", "price": 98.0, "index": 8, "confirmation_index": 10, "timestamp": "8"}
+    )
+    live_indicators["M5"]["atr"] = 4.0
+    live_signal["trade_signal"] = "SELL"
+
+    sig2, ind2, st2 = smc_strategy.capture_trade_context(
+        signal={"trade_signal": "BUY"},
+        indicator_snapshots=live_indicators,
+        strategy_snapshot=live_strategy_snapshot,
+    )
+    ts_immediate = datetime(2026, 12, 1, 10, 1, 0)
+    sim.queue_signal(
+        strategy_id="smc",
+        symbol="Volatility 25 Index",
+        signal_timestamp=ts_immediate,
+        signal=sig2,
+        indicator_snapshots=ind2,
+        strategy_snapshot=st2,
+        pre_captured=True,
+    )
+
+    # Mutate live state again after both signals are queued.
+    live_swings_m5.clear()
+    live_indicators["M5"]["atr"] = 10.0
+
+    # At 10:01:00, Signal 2 fills using latest swing_low=98.0 (index=8) and atr=4.0 -> SL = 97.6.
+    ev1 = sim.process_m1_candle(
+        m1_candle(ts_immediate, 100.0, 100.5, 99.6, 100.2, spread=0),
+        smc_strategy,
+    )
+    assert len(ev1["opened"]) == 1
+    assert ev1["opened"][0]["signal_timestamp"] == ts_immediate
+    assert ev1["opened"][0]["stop_loss"] == pytest.approx(97.6)
+
+    # At 10:02:00, deferred Signal 1 fills using its original swing_low=95.0 and atr=1.0 -> SL = 94.9.
+    ev2 = sim.process_m1_candle(
+        m1_candle(datetime(2026, 12, 1, 10, 2, 0), 100.0, 100.5, 99.6, 100.2, spread=0),
+        smc_strategy,
+    )
+    assert len(ev2["opened"]) == 1
+    assert ev2["opened"][0]["signal_timestamp"] == ts_deferred
+    assert ev2["opened"][0]["stop_loss"] == pytest.approx(94.9)
+
+
+def test_pre_captured_multiple_signals_fifo_on_eligible_m1_candle():
+    config = BacktestExecutionConfig(point_size=0.001, risk_reward_ratio=2.0)
+    smc_strategy = SMCStrategy()
+    sim = BacktestingExecutionSimulator(config)
+
+    ts_1 = datetime(2026, 12, 1, 10, 1, 10)
+    ts_2 = datetime(2026, 12, 1, 10, 1, 30)
+    ts_3 = datetime(2026, 12, 1, 10, 1, 50)
+    c_1002 = datetime(2026, 12, 1, 10, 2, 0)
+
+    for idx, ts in enumerate((ts_1, ts_2, ts_3), start=1):
+        sig, ind, st = smc_strategy.capture_trade_context(
+            signal={"trade_signal": "BUY"},
+            indicator_snapshots={"M5": {"atr": 1.0}},
+            strategy_snapshot={
+                "M5": {
+                    "swings": [
+                        {
+                            "type": "LOW",
+                            "price": 95.0 + idx * 0.5,
+                            "index": idx,
+                            "confirmation_index": idx + 2,
+                            "timestamp": str(idx),
+                        }
+                    ]
+                }
+            },
+        )
+        queued = sim.queue_signal(
+            strategy_id="smc",
+            symbol="Volatility 25 Index",
+            signal_timestamp=ts,
+            signal=sig,
+            indicator_snapshots=ind,
+            strategy_snapshot=st,
+            pre_captured=True,
+        )
+        assert queued is not None
+
+    # Duplicate signal_timestamp is still rejected.
+    assert (
+        sim.queue_signal(
+            strategy_id="smc",
+            symbol="Volatility 25 Index",
+            signal_timestamp=ts_1,
+            signal={"trade_signal": "BUY"},
+            indicator_snapshots={"M5": {"atr": 1.0}},
+            strategy_snapshot={"M5": {"swings": ()}},
+            pre_captured=True,
+        )
+        is None
+    )
+
+    ev = sim.process_m1_candle(
+        m1_candle(c_1002, 100.0, 100.5, 99.6, 100.2, spread=0),
+        smc_strategy,
+    )
+    assert [t["signal_timestamp"] for t in ev["opened"]] == [ts_1, ts_2, ts_3]
+    assert [t["trade_id"] for t in ev["opened"]] == ["TRD-0001", "TRD-0002", "TRD-0003"]
+    assert [t["stop_loss"] for t in ev["opened"]] == pytest.approx([95.4, 95.9, 96.4])
+
+
+def test_generic_strategy_capture_trade_context_isolates_nested_mutations():
+    class CustomStrategy(BacktestingStrategy):
+        strategy_id = "custom_generic_capture"
+        required_timeframes = ("M1",)
+        required_indicators = {"M1": ("ema20",)}
+
+        def evaluate(self, symbol, indicator_snapshots, strategy_snapshot, latest_closed):
+            return {"trade_signal": "BUY"}
+
+    strategy = CustomStrategy()
+    live_signal = {"trade_signal": "BUY", "meta": {"tags": ["a"]}}
+    live_indicators = {"M1": {"ema20": 100.0, "nested": [1, 2]}}
+    live_strategy_snapshot = {"M1": {"levels": [{"price": 99.0}]}}
+
+    cap_sig, cap_ind, cap_st = strategy.capture_trade_context(
+        signal=live_signal,
+        indicator_snapshots=live_indicators,
+        strategy_snapshot=live_strategy_snapshot,
+    )
+
+    # Mutate all nested containers after capture.
+    live_signal["meta"]["tags"].append("b")
+    live_indicators["M1"]["nested"].append(3)
+    live_strategy_snapshot["M1"]["levels"][0]["price"] = 50.0
+
+    assert cap_sig == {"trade_signal": "BUY", "meta": {"tags": ["a"]}}
+    assert cap_ind == {"M1": {"ema20": 100.0, "nested": [1, 2]}}
+    assert cap_st == {"M1": {"levels": [{"price": 99.0}]}}

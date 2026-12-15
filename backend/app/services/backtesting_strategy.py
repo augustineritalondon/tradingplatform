@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import copy
 from dataclasses import dataclass
 import math
 from typing import Any, Callable
@@ -82,6 +83,20 @@ class BacktestingStrategy(ABC):
         latest_closed: dict[str, Any],
     ) -> dict[str, Any]:
         """Evaluate the strategy at the current decision point."""
+
+    def capture_trade_context(
+        self,
+        *,
+        signal: dict[str, Any],
+        indicator_snapshots: dict[str, Any],
+        strategy_snapshot: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
+        """Capture an isolated snapshot of signal-time state for deferred execution."""
+        return (
+            copy.deepcopy(signal),
+            copy.deepcopy(indicator_snapshots),
+            copy.deepcopy(strategy_snapshot),
+        )
 
     def create_trade_parameters(
         self,

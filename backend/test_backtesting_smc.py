@@ -769,3 +769,203 @@ def test_manual_swing_fixture_respects_confirmation_index():
     assert len(events) == 1
     assert events[0]["swing_index"] == 3
     assert events[0]["break_index"] == 6
+
+
+def test_equal_levels_parity_with_bruteforce_including_broken_swings():
+    import math
+
+    candles = []
+    for i in range(300):
+        wave = math.sin(i * 0.45) * 4.0 + (i % 7) * 0.12
+        base = 100.0 + wave
+        high = base + 1.2 + (i % 3) * 0.15
+        low = base - 1.2 - (i % 4) * 0.15
+        close = high - 0.05 if math.sin(i * 0.45) >= 0 else low + 0.05
+        candles.append({
+            "timestamp": str(i),
+            "open": base,
+            "high": high,
+            "low": low,
+            "close": close,
+        })
+
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+    for candle in candles:
+        engine.update(candle)
+
+    # Compute exact brute-force reference from the same confirmed swings.
+    swings = engine.swings
+    expected_levels = []
+    seen_pairs = set()
+    for new_swing in swings:
+        for prev_swing in swings:
+            if prev_swing is new_swing:
+                continue
+            if prev_swing["type"] != new_swing["type"]:
+                continue
+            if prev_swing["confirmation_index"] >= new_swing["confirmation_index"]:
+                continue
+            if abs(prev_swing["price"] - new_swing["price"]) > 0.5:
+                continue
+            pair = tuple(sorted((prev_swing["index"], new_swing["index"])))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            expected_levels.append({
+                "type": "EQUAL_HIGH" if new_swing["type"] == "HIGH" else "EQUAL_LOW",
+                "price": (prev_swing["price"] + new_swing["price"]) / 2,
+                "swing_indices": list(pair),
+                "formation_index": new_swing["confirmation_index"],
+            })
+
+    assert len(engine.equal_levels) > 0
+    assert any(lvl["type"] == "EQUAL_HIGH" for lvl in engine.equal_levels)
+    assert any(lvl["type"] == "EQUAL_LOW" for lvl in engine.equal_levels)
+    # Confirm broken (non-active) historical swings were still included.
+    assert len(engine.broken_highs) > 0 or len(engine.broken_lows) > 0
+    assert engine.equal_levels == expected_levels
+
+
+def test_equal_levels_boundary_0_5_duplicate_prevention_and_timing():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+    # Two swing highs: index 2 at 100.1, index 7 at 100.6 (diff == 0.5 -> match)
+    # Third swing high: index 12 at 101.1001 (diff from 100.6 == 0.5001 -> no match)
+    # Two swing lows: index 4 at 95.5, index 9 at 95.0 (diff == 0.5 -> match)
+    series = [
+        (98.0, 96.0),
+        (99.0, 96.2),
+        (100.1, 96.5),   # pivot HIGH @ 2 (confirmed @ 4)
+        (99.2, 95.8),
+        (98.5, 95.5),    # pivot LOW @ 4 (confirmed @ 6)
+        (98.8, 96.0),
+        (99.4, 96.4),
+        (100.6, 96.8),   # pivot HIGH @ 7 (confirmed @ 9) -> EQUAL_HIGH (2, 7)
+        (99.5, 96.0),
+        (98.9, 95.0),    # pivot LOW @ 9 (confirmed @ 11) -> EQUAL_LOW (4, 9)
+        (99.3, 95.8),
+        (99.8, 96.2),
+        (101.1001, 96.6),  # pivot HIGH @ 12 (confirmed @ 14) -> diff 0.5001, no match
+        (100.0, 96.1),
+        (99.1, 95.9),
+    ]
+    candles = [
+        {"timestamp": str(i), "open": 97.0, "high": h, "low": l, "close": 97.0}
+        for i, (h, l) in enumerate(series)
+    ]
+
+    for i, candle in enumerate(candles):
+        engine.update(candle)
+        if i < 9:
+            assert engine.equal_levels == []
+        elif i == 9:
+            assert len(engine.equal_levels) == 1
+            assert engine.equal_levels[0]["type"] == "EQUAL_HIGH"
+            assert engine.equal_levels[0]["swing_indices"] == [2, 7]
+            assert engine.equal_levels[0]["formation_index"] == 9
+        elif i == 11:
+            assert len(engine.equal_levels) == 2
+            assert engine.equal_levels[1]["type"] == "EQUAL_LOW"
+            assert engine.equal_levels[1]["swing_indices"] == [4, 9]
+            assert engine.equal_levels[1]["formation_index"] == 11
+
+    assert len(engine.equal_levels) == 2
+    assert (2, 7) in engine.equal_level_pairs
+    assert (4, 9) in engine.equal_level_pairs
+
+    # Re-updating or manual duplicate pair check preserves duplicate prevention.
+    assert len(engine.equal_level_pairs) == 2
+
+
+def test_liquidity_sweeps_parity_with_bruteforce():
+    import math
+
+    candles = []
+    for i in range(300):
+        wave = math.sin(i * 0.45) * 4.0 + (i % 7) * 0.12
+        base = 100.0 + wave
+        high = base + 1.4 + (i % 3) * 0.15
+        low = base - 1.4 - (i % 4) * 0.15
+        close = base + (0.2 if i % 2 == 0 else -0.2)
+        candles.append({
+            "timestamp": str(i),
+            "open": base,
+            "high": high,
+            "low": low,
+            "close": close,
+        })
+
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+    for candle in candles:
+        engine.update(candle)
+
+    # Brute-force reference over engine.equal_levels and engine.candles.
+    expected_sweeps = []
+    swept = set()
+    for current_index, candle in enumerate(engine.candles):
+        candle_high = float(candle["high"])
+        candle_low = float(candle["low"])
+        candle_close = float(candle["close"])
+        for level_index, level in enumerate(engine.equal_levels):
+            if level_index in swept:
+                continue
+            if current_index <= level["formation_index"]:
+                continue
+            price = level["price"]
+            sweep_type = None
+            if level["type"] == "EQUAL_HIGH":
+                if candle_high > price and candle_close < price:
+                    sweep_type = "BEARISH"
+            elif level["type"] == "EQUAL_LOW":
+                if candle_low < price and candle_close > price:
+                    sweep_type = "BULLISH"
+            if sweep_type:
+                expected_sweeps.append({
+                    "type": sweep_type,
+                    "price": price,
+                    "level_formation_index": level["formation_index"],
+                    "sweep_index": current_index,
+                    "timestamp": candle["timestamp"],
+                })
+                swept.add(level_index)
+
+    assert len(engine.liquidity_sweeps) > 0
+    assert any(s["type"] == "BEARISH" for s in engine.liquidity_sweeps)
+    assert any(s["type"] == "BULLISH" for s in engine.liquidity_sweeps)
+    assert engine.liquidity_sweeps == expected_sweeps
+
+
+def test_liquidity_sweeps_strict_boundaries_multiple_levels_and_no_duplicates():
+    engine = IncrementalSMC(left_bars=2, right_bars=2)
+    # Seed 4 candles and 3 equal levels (formed on index 2 and index 4).
+    engine.candles = [
+        {"timestamp": str(i), "open": 97.5, "high": 98.0, "low": 97.0, "close": 97.5}
+        for i in range(4)
+    ]
+    engine.equal_levels = [
+        {"type": "EQUAL_HIGH", "price": 100.5, "swing_indices": [0, 2], "formation_index": 2},
+        {"type": "EQUAL_LOW", "price": 95.0, "swing_indices": [1, 3], "formation_index": 2},
+        {"type": "EQUAL_HIGH", "price": 100.2, "swing_indices": [0, 3], "formation_index": 4},
+    ]
+
+    # Index 4: touches 100.5 and 95.0 without strict crossing; level 2 formed at index 4 cannot sweep yet.
+    engine.update({"timestamp": "4", "open": 97.5, "high": 100.5, "low": 95.0, "close": 97.5})
+    assert engine.liquidity_sweeps == []
+
+    # Index 5: closes equal to level price 100.5 -> strict inequality must NOT sweep.
+    engine.update({"timestamp": "5", "open": 97.5, "high": 101.0, "low": 96.0, "close": 100.5})
+    assert engine.liquidity_sweeps == []
+
+    engine.update({"timestamp": "6", "open": 97.5, "high": 99.0, "low": 94.5, "close": 95.0})
+    assert engine.liquidity_sweeps == []
+
+    # Index 7: sweeps all three levels in one candle (wide range closing at 97.5).
+    engine.update({"timestamp": "7", "open": 97.5, "high": 101.0, "low": 94.5, "close": 97.5})
+    assert len(engine.liquidity_sweeps) == 3
+    # Ordering must match equal_levels index order: 0 (100.5), 1 (95.0), 2 (100.2).
+    assert [s["price"] for s in engine.liquidity_sweeps] == [100.5, 95.0, 100.2]
+    assert [s["type"] for s in engine.liquidity_sweeps] == ["BEARISH", "BULLISH", "BEARISH"]
+    assert all(s["sweep_index"] == 7 for s in engine.liquidity_sweeps)
+
+    # Index 8: another wide candle must NOT generate duplicate sweeps.
+    engine.update({"timestamp": "8", "open": 97.5, "high": 102.0, "low": 93.0, "close": 97.5})
+    assert len(engine.liquidity_sweeps) == 3

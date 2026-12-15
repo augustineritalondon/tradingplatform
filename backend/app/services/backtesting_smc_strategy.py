@@ -1,4 +1,5 @@
 from typing import Any
+import copy
 
 from app.services.backtesting_smc_replay import BacktestingSMCReplay
 from app.services.backtesting_strategy import (
@@ -101,6 +102,42 @@ class SMCStrategy(BacktestingStrategy):
             for timeframe in self.required_timeframes
         }
         return analyze_strategy(symbol, indicator_data, smc_data)
+
+    def capture_trade_context(
+        self,
+        *,
+        signal: dict[str, Any],
+        indicator_snapshots: dict[str, Any],
+        strategy_snapshot: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
+        """Capture only the M5 ATR and M5 swings needed for deferred SL/TP."""
+        captured_signal = copy.deepcopy(signal)
+
+        m5_ind = (
+            indicator_snapshots.get("M5")
+            if isinstance(indicator_snapshots, dict)
+            else None
+        )
+        captured_indicators = (
+            {"M5": {"atr": m5_ind.get("atr")}}
+            if isinstance(m5_ind, dict)
+            else {}
+        )
+
+        m5_smc = (
+            strategy_snapshot.get("M5")
+            if isinstance(strategy_snapshot, dict)
+            else None
+        )
+        if isinstance(m5_smc, dict):
+            converted_swings = tuple(
+                _convert_swings_for_stop_loss(m5_smc.get("swings", []))
+            )
+            captured_strategy: Any = {"M5": {"swings": converted_swings}}
+        else:
+            captured_strategy = None
+
+        return captured_signal, captured_indicators, captured_strategy
 
     def create_trade_parameters(
         self,

@@ -5,6 +5,7 @@ from app.services.multi_timeframe_engine import calculate_multi_timeframe_snapsh
 from app.services.indicator_engine import calculate_indicator_snapshot
 from app.services.market_data import process_candles
 from app.services.strategy_engine import analyze_strategy
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -12,6 +13,10 @@ from datetime import datetime
 from math import isfinite
 from typing import Optional
 
+from app.api.backtesting import (
+    router as backtesting_router,
+    shutdown_backtest_runner,
+)
 from app.services.execution_engine import (
     create_instruction_from_approved_trade,
     get_pending_instructions,
@@ -20,11 +25,22 @@ from app.services.execution_engine import (
     get_execution_history,
 )
 
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    try:
+        yield
+    finally:
+        shutdown_backtest_runner()
+
+
 app = FastAPI(
     title="Deriv Trading Platform",
     description="Automated trading platform for Deriv MT5 synthetic indices",
     version="0.3.0",
+    lifespan=lifespan,
 )
+app.include_router(backtesting_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

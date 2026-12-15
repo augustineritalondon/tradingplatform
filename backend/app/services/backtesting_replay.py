@@ -95,12 +95,17 @@ class BacktestingReplay:
             return None
         return self.execution.account.get_performance_summary()
 
-    def advance(self, decision_time: datetime):
+    def advance(
+        self,
+        decision_time: datetime,
+        *,
+        allow_trading: bool = True,
+    ):
         clock_result = self.clock.advance(decision_time)
         newly_closed = clock_result["newly_closed"]
 
         execution_events = {"opened": [], "closed": [], "rejected": []}
-        if self.execution is not None:
+        if allow_trading and self.execution is not None:
             for m1_candle in newly_closed.get("M1", []):
                 step_events = self.execution.process_m1_candle(
                     m1_candle,
@@ -122,36 +127,46 @@ class BacktestingReplay:
         )
         indicator_snapshots = self.indicators.update(strategy_newly_closed)
 
-        self.decision_count += 1
-
         strategy_result = None
-        has_new_decision_candle = bool(
-            newly_closed.get(self.strategy.decision_timeframe)
-        )
+        if allow_trading:
+            self.decision_count += 1
+            has_new_decision_candle = bool(
+                newly_closed.get(self.strategy.decision_timeframe)
+            )
 
-        if has_new_decision_candle and self.strategy.is_ready(
-            indicator_snapshots,
-            strategy_snapshots,
-        ):
-            strategy_result = self.strategy.evaluate(
-                self.symbol,
+            if has_new_decision_candle and self.strategy.is_ready(
                 indicator_snapshots,
                 strategy_snapshots,
-                clock_result["latest_closed"],
-            )
-            if (
-                self.execution is not None
-                and isinstance(strategy_result, dict)
-                and strategy_result.get("trade_signal") in ("BUY", "SELL")
             ):
-                self.execution.queue_signal(
-                    strategy_id=self.strategy.strategy_id,
-                    symbol=self.symbol,
-                    signal_timestamp=decision_time,
-                    signal=strategy_result,
-                    indicator_snapshots=indicator_snapshots,
-                    strategy_snapshot=strategy_snapshots,
+                strategy_result = self.strategy.evaluate(
+                    self.symbol,
+                    indicator_snapshots,
+                    strategy_snapshots,
+                    clock_result["latest_closed"],
                 )
+                if (
+                    self.execution is not None
+                    and isinstance(strategy_result, dict)
+                    and strategy_result.get("trade_signal") in ("BUY", "SELL")
+                ):
+                    (
+                        captured_signal,
+                        captured_indicators,
+                        captured_strategy_snapshot,
+                    ) = self.strategy.capture_trade_context(
+                        signal=strategy_result,
+                        indicator_snapshots=indicator_snapshots,
+                        strategy_snapshot=strategy_snapshots,
+                    )
+                    self.execution.queue_signal(
+                        strategy_id=self.strategy.strategy_id,
+                        symbol=self.symbol,
+                        signal_timestamp=decision_time,
+                        signal=captured_signal,
+                        indicator_snapshots=captured_indicators,
+                        strategy_snapshot=captured_strategy_snapshot,
+                        pre_captured=True,
+                    )
 
         execution_payload = None
         account_payload = None

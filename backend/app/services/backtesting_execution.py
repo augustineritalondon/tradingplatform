@@ -188,6 +188,7 @@ class BacktestingExecutionSimulator:
         signal: dict[str, Any],
         indicator_snapshots: dict[str, Any],
         strategy_snapshot: Any,
+        pre_captured: bool = False,
     ) -> dict[str, Any] | None:
         if not isinstance(signal, dict):
             return None
@@ -217,9 +218,17 @@ class BacktestingExecutionSimulator:
             "status": "PENDING",
             "rejection_reason": None,
             "_context": {
-                "signal": copy.deepcopy(signal),
-                "indicator_snapshots": copy.deepcopy(indicator_snapshots),
-                "strategy_snapshot": copy.deepcopy(strategy_snapshot),
+                "signal": signal if pre_captured else copy.deepcopy(signal),
+                "indicator_snapshots": (
+                    indicator_snapshots
+                    if pre_captured
+                    else copy.deepcopy(indicator_snapshots)
+                ),
+                "strategy_snapshot": (
+                    strategy_snapshot
+                    if pre_captured
+                    else copy.deepcopy(strategy_snapshot)
+                ),
             },
         }
         if self.account is not None:
@@ -398,10 +407,10 @@ class BacktestingExecutionSimulator:
             context = pending.pop("_context")
 
             params = strategy.create_trade_parameters(
-                signal=copy.deepcopy(context["signal"]),
+                signal=context["signal"],
                 entry_price=entry_price,
-                indicator_snapshots=copy.deepcopy(context["indicator_snapshots"]),
-                strategy_snapshot=copy.deepcopy(context["strategy_snapshot"]),
+                indicator_snapshots=context["indicator_snapshots"],
+                strategy_snapshot=context["strategy_snapshot"],
                 execution_config=self.config,
             )
 
