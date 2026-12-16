@@ -53,6 +53,7 @@ interface AccountSnapshot {
   equity?: number;
   free_margin?: number;
   margin?: number;
+  day_start_equity?: number;
   currency?: string;
   account_mode?: number | string;
   trade_allowed?: boolean;
@@ -82,6 +83,7 @@ interface ExecutionInstructionRecord {
   entry_price?: number;
   stop_loss?: number;
   take_profit?: number;
+  risk_amount?: number;
   created_at?: string;
   updated_at?: string;
   timestamp?: string;
@@ -285,10 +287,13 @@ export default function TradePage() {
     H1: null,
     H4: null,
   });
+  const [pendingInstructions, setPendingInstructions] = useState<ExecutionInstructionRecord[]>([]);
+  const [pendingError, setPendingError] = useState<string | null>(null);
   const [executionHistory, setExecutionHistory] = useState<ExecutionInstructionRecord[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
   // Explicit strategy analysis trigger state (POST /trade/analyze/{symbol})
+  const [showAnalyzeConfirm, setShowAnalyzeConfirm] = useState<boolean>(false);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
@@ -366,12 +371,13 @@ export default function TradePage() {
     async (symbol: string, signal: AbortSignal, gen: number) => {
       const encodedSymbol = encodeURIComponent(symbol);
       try {
-        const [healthRes, ticksRes, tickRes, snapRes, historyRes, ...candleResponses] =
+        const [healthRes, ticksRes, tickRes, snapRes, pendingRes, historyRes, ...candleResponses] =
           await Promise.allSettled([
             fetch(`${API_BASE_URL}/health`, { signal }),
             fetch(`${API_BASE_URL}/market/ticks`, { signal }),
             fetch(`${API_BASE_URL}/market/tick/${encodedSymbol}`, { signal }),
             fetch(`${API_BASE_URL}/account/snapshot/${encodedSymbol}`, { signal }),
+            fetch(`${API_BASE_URL}/execution/pending/${encodedSymbol}`, { signal }),
             fetch(`${API_BASE_URL}/execution/history`, { signal }),
             ...STRATEGY_TIMEFRAMES.map((tf) =>
               fetch(`${API_BASE_URL}/market/candles/${encodedSymbol}/${tf}`, { signal })
@@ -434,6 +440,21 @@ export default function TradePage() {
         } else {
           setSnapshot(null);
           setSnapshotError("Failed to fetch account snapshot.");
+        }
+
+        // Pending execution instructions for selected symbol
+        if (pendingRes.status === "fulfilled" && pendingRes.value.ok) {
+          const pendingJson = await pendingRes.value.json();
+          if (pendingJson?.success && Array.isArray(pendingJson?.instructions)) {
+            setPendingInstructions(pendingJson.instructions);
+            setPendingError(null);
+          } else {
+            setPendingInstructions([]);
+            setPendingError(pendingJson?.message || "Pending instructions unavailable.");
+          }
+        } else {
+          setPendingInstructions([]);
+          setPendingError("Failed to fetch pending execution instructions.");
         }
 
         // Execution history
@@ -522,6 +543,7 @@ export default function TradePage() {
 
   const handleRunAnalysis = async () => {
     if (isAnalyzing) return;
+    setShowAnalyzeConfirm(false);
     setIsAnalyzing(true);
     setAnalysisError(null);
     const targetSymbol = selectedSymbol;
@@ -637,14 +659,29 @@ export default function TradePage() {
           `Account history snapshot is stale (${historyAgeSec !== null ? `${Math.round(historyAgeSec)}s` : "unknown age"}; max ${FRESHNESS_THRESHOLD_SECONDS}s).`
         );
       }
-      const dailyPnl = typeof snapshot.daily_pnl === "number" ? snapshot.daily_pnl : null;
-      const balance = typeof snapshot.balance === "number" ? snapshot.balance : null;
+      const dailyPnl =
+        typeof snapshot.daily_pnl === "number" && Number.isFinite(snapshot.daily_pnl)
+          ? snapshot.daily_pnl
+          : null;
+      const dayStartEquity =
+        typeof snapshot.day_start_equity === "number" &&
+        Number.isFinite(snapshot.day_start_equity) &&
+        snapshot.day_start_equity > 0
+          ? snapshot.day_start_equity
+          : null;
       const maxLossPct = Number(maxDailyLoss);
-      if (dailyPnl !== null && balance !== null && balance > 0 && Number.isFinite(maxLossPct)) {
-        const dailyLossLimitAmount = -(balance * (maxLossPct / 100));
-        if (dailyPnl <= dailyLossLimitAmount) {
+
+      if (dayStartEquity === null) {
+        reasons.push(
+          "Account day_start_equity is missing or non-positive; daily loss readiness is unavailable."
+        );
+      } else if (dailyPnl === null) {
+        reasons.push("Account daily_pnl is missing or invalid; daily loss readiness is unavailable.");
+      } else if (Number.isFinite(maxLossPct)) {
+        const dailyLossPercentage = Math.max(0, (-dailyPnl / dayStartEquity) * 100);
+        if (dailyLossPercentage >= maxLossPct) {
           reasons.push(
-            `Daily loss limit reached (${formatNumber(dailyPnl)} vs limit ${formatNumber(dailyLossLimitAmount)}).`
+            `Daily loss limit reached (${dailyLossPercentage.toFixed(2)}% >= ${maxLossPct.toFixed(2)}% limit).`
           );
         }
       }
@@ -766,14 +803,55 @@ export default function TradePage() {
 
             <button
               type="button"
-              onClick={handleRunAnalysis}
+              onClick={() => setShowAnalyzeConfirm(true)}
               disabled={isAnalyzing}
               className="px-4 py-2 rounded-lg text-sm font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition"
             >
-              {isAnalyzing ? "Running Analysis..." : "Run Strategy Analysis"}
+              {isAnalyzing ? "Analyzing..." : "Analyze & Queue Approved Trade"}
             </button>
           </div>
         </header>
+
+        {showAnalyzeConfirm && (
+          <section className="mt-5 rounded-xl border border-amber-500/40 bg-amber-950/25 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-amber-300">
+                  Confirm Strategy Analysis for {selectedSymbol}
+                </h2>
+                <p className="text-xs text-slate-200">
+                  This sends{" "}
+                  <code className="text-amber-200">POST /trade/analyze/{selectedSymbol}</code>{" "}
+                  using backend DEMO-only and <code className="text-amber-200">DEFAULT_RISK_CONFIG</code>{" "}
+                  checks. If the strategy and risk assessment approve a setup, it will create a{" "}
+                  <strong className="text-amber-200">PENDING</strong> execution instruction in{" "}
+                  <code className="text-amber-200">execution.db</code>. Creating a PENDING
+                  instruction does <strong>not</strong> itself place a broker order (actual order
+                  placement is governed separately by MT5 EA{" "}
+                  <code className="text-amber-200">EnableTradeExecution</code>).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowAnalyzeConfirm(false)}
+                  disabled={isAnalyzing}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-50 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunAnalysis}
+                  disabled={isAnalyzing}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                >
+                  {isAnalyzing ? "Running..." : "Confirm & Run Analysis"}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Honest Capability & Safety Notice */}
         <section className="mt-5 rounded-xl border border-blue-500/25 bg-blue-950/20 p-4 text-xs text-slate-300 space-y-1">
@@ -782,11 +860,12 @@ export default function TradePage() {
           </div>
           <p>
             <strong>Start / Stop Monitoring</strong> controls live frontend polling of MT5 account,
-            market tick, candle, and execution history feeds — the backend does not expose an
-            automated strategy daemon start/stop endpoint.{" "}
-            <strong>Run Strategy Analysis</strong> calls{" "}
-            <code className="text-blue-200">POST /trade/analyze/{selectedSymbol}</code> on demand;
-            if the backend returns <code className="text-emerald-300">APPROVED</code>, it queues a{" "}
+            market tick, candle, pending instruction, and execution history feeds — the backend
+            does not expose an automated strategy daemon start/stop endpoint.{" "}
+            <strong>Analyze &amp; Queue Approved Trade</strong> calls{" "}
+            <code className="text-blue-200">POST /trade/analyze/{selectedSymbol}</code> after
+            explicit confirmation; if the backend returns{" "}
+            <code className="text-emerald-300">APPROVED</code>, it queues a{" "}
             <code className="text-slate-200">PENDING</code> instruction in{" "}
             <code className="text-slate-200">execution.db</code> (MT5 EA{" "}
             <code className="text-slate-200">EnableTradeExecution</code> governs actual broker order
@@ -825,6 +904,7 @@ export default function TradePage() {
                   onChange={(e) => {
                     setSelectedSymbol(e.target.value);
                     setIsInitialLoading(true);
+                    setShowAnalyzeConfirm(false);
                     setAnalysisResult(null);
                     setAnalysisError(null);
                   }}
@@ -1149,7 +1229,7 @@ export default function TradePage() {
 
           {!analysisResult ? (
             <div className="rounded-lg border border-dashed border-slate-700 bg-[#0a101d] p-6 text-center text-sm text-slate-400">
-              Click <strong>Run Strategy Analysis</strong> above to evaluate{" "}
+              Click <strong>Analyze &amp; Queue Approved Trade</strong> above to evaluate{" "}
               <span className="text-slate-200">{selectedSymbol}</span> using the backend SMC
               strategy engine.
             </div>
@@ -1255,6 +1335,103 @@ export default function TradePage() {
                   Risk Assessment Note: {String(analysisResult.risk_assessment.reason)}
                 </div>
               )}
+            </div>
+          )}
+        </section>
+
+        {/* Pending Execution Instructions */}
+        <section className="mt-6 rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-3">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Pending Execution Instructions ({pendingInstructions.length})
+              </h2>
+              <p className="text-xs text-slate-400">
+                Queued <code className="text-slate-300">PENDING</code> instructions for{" "}
+                <span className="text-slate-200">{selectedSymbol}</span> from{" "}
+                <code className="text-slate-300">GET /execution/pending/{selectedSymbol}</code>.
+                In-flight <code className="text-slate-300">EXECUTING</code> instructions are not
+                listed because the backend does not expose a listing endpoint for them.
+              </p>
+            </div>
+          </div>
+
+          {pendingError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+              {pendingError}
+            </div>
+          )}
+
+          {isInitialLoading && pendingInstructions.length === 0 && !pendingError ? (
+            <div className="rounded-lg border border-dashed border-slate-800 bg-[#0a101d] p-6 text-center text-sm text-slate-400">
+              Loading pending instructions...
+            </div>
+          ) : pendingInstructions.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-800 bg-[#0a101d] p-6 text-center text-sm text-slate-400">
+              No pending execution instructions for {selectedSymbol}.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="py-2 pr-3">Instruction ID</th>
+                    <th className="py-2 pr-3">Dir</th>
+                    <th className="py-2 pr-3">Vol</th>
+                    <th className="py-2 pr-3">Entry</th>
+                    <th className="py-2 pr-3">SL / TP</th>
+                    <th className="py-2 pr-3">Risk</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2 text-right">Created</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {pendingInstructions.map((item, idx) => {
+                    const dir = String(item.direction || item.action || "—").toUpperCase();
+                    return (
+                      <tr
+                        key={String(item.instruction_id ?? item.id ?? idx)}
+                        className="text-slate-200"
+                      >
+                        <td className="py-2.5 pr-3 font-mono text-slate-300">
+                          {item.instruction_id ?? item.id ?? "—"}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${
+                              dir === "BUY"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : dir === "SELL"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : "bg-slate-800 text-slate-300"
+                            }`}
+                          >
+                            {dir}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono">{item.volume ?? "—"}</td>
+                        <td className="py-2.5 pr-3 font-mono">{formatPrice(item.entry_price)}</td>
+                        <td className="py-2.5 pr-3 font-mono text-slate-400">
+                          {formatPrice(item.stop_loss)} / {formatPrice(item.take_profit)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono">
+                          {item.risk_amount !== undefined
+                            ? `$${formatNumber(item.risk_amount)}`
+                            : "—"}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300">
+                            PENDING
+                          </span>
+                        </td>
+                        <td className="py-2.5 text-right text-slate-400 whitespace-nowrap">
+                          {formatTimestamp(item.created_at || item.timestamp)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </section>
