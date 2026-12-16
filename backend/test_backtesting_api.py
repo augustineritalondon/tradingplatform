@@ -666,6 +666,10 @@ def test_progress_endpoint_while_running_thread_safety_and_final_snapshot(tmp_pa
         assert mid["winning_trades"] == 1
         assert mid["win_rate"] == pytest.approx(100.0)
         assert mid["open_trades_count"] == 1
+        assert len(mid["candles"]) == 250
+        assert set(mid["candles"][0].keys()) == {"timestamp", "open", "high", "low", "close"}
+        assert len(mid["active_positions"]) == 1
+        assert mid["active_positions"][0]["direction"] == "BUY"
         assert [ev["event_type"] for ev in mid["recent_events"]] == ["ENTRY", "EXIT", "ENTRY"]
         assert mid["recent_events"][1]["exit_reason"] == "TAKE_PROFIT"
         assert mid["recent_events"][1]["realized_pnl"] > 0
@@ -792,5 +796,153 @@ def test_progress_bounded_recent_events_and_failed_run(tmp_path):
         assert fail_prog["status"] == "FAILED"
         assert "No M1 candles found" in (fail_prog["error"] or "")
     finally:
+        app.dependency_overrides.clear()
+        runner.shutdown(wait=True)
+
+
+def test_cancel_running_pending_completed_and_unknown_runs(tmp_path):
+    import threading
+
+    start_m1 = datetime(2026, 11, 30, 22, 0)
+    m1 = [
+        {
+            "timestamp": start_m1 + timedelta(minutes=i),
+            "open": 100.0,
+            "high": 100.5,
+            "low": 99.5,
+            "close": 100.2,
+            "spread": 10,
+        }
+        for i in range(420)
+    ]
+    m5 = [
+        {
+            "timestamp": start_m1 + timedelta(minutes=i * 5),
+            "open": 100.0,
+            "high": 100.6,
+            "low": 99.4,
+            "close": 100.2,
+            "spread": 10,
+        }
+        for i in range(84)
+    ]
+    _write_csv(tmp_path / "Volatility_25_Index_M1.csv", m1)
+    _write_csv(tmp_path / "Volatility_25_Index_M5.csv", m5)
+
+    reached_255 = threading.Event()
+    release_run = threading.Event()
+
+    class BlockingAfter255Strategy(ScriptedTestStrategy):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def evaluate(self, symbol, indicator_snapshots, strategy_snapshot, latest_closed):
+            self.calls += 1
+            if self.calls == 255:
+                reached_255.set()
+                release_run.wait(timeout=3.0)
+            return super().evaluate(symbol, indicator_snapshots, strategy_snapshot, latest_closed)
+
+    strategy = BlockingAfter255Strategy()
+    registry = StrategyRegistry()
+    registry.register(strategy)
+    runner = BacktestRunner(
+        data_directory=tmp_path,
+        registry=registry,
+        max_concurrent_runs=2,
+        max_retained_runs=5,
+    )
+    client = _make_client_with_runner(runner)
+
+    payload = {
+        "strategy_id": "scripted_api_test",
+        "symbol": "Volatility 25 Index",
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-01",
+        "initial_balance": 10000.0,
+        "risk_per_trade": 1.0,
+        "risk_reward_ratio": 2.0,
+        "max_daily_loss": 3.0,
+        "max_open_trades": 2,
+        "max_trades_per_day": 5,
+    }
+
+    try:
+        # 1. Unknown run ID -> 404
+        assert client.post("/backtesting/runs/nonexistent/cancel").status_code == 404
+
+        # 2. Cancel a RUNNING run after candle 250 snapshot is published
+        r_run = client.post("/backtesting/runs", json=payload)
+        assert r_run.status_code == 202
+        running_id = r_run.json()["run_id"]
+        assert reached_255.wait(timeout=3.0)
+
+        cancel_resp = client.post(f"/backtesting/runs/{running_id}/cancel")
+        assert cancel_resp.status_code == 200
+        release_run.set()
+
+        deadline = time.perf_counter() + 5.0
+        prog = cancel_resp.json()
+        while prog["status"] in ("PENDING", "RUNNING") and time.perf_counter() < deadline:
+            prog = client.get(f"/backtesting/runs/{running_id}/progress").json()
+            time.sleep(0.01)
+
+        assert prog["status"] == "CANCELLED"
+        assert prog["error"] is None
+        assert prog["processed_candles"] == 250
+        # Ensure cancelled run stopped at candle 256 and did not process all 300 candles
+        assert strategy.calls < 260
+
+        # 3. Cancel a PENDING run before its worker starts
+        with runner._lock:
+            runner._runs["pending_test"] = {
+                "run_id": "pending_test",
+                "status": "PENDING",
+                "config": {"initial_balance": 10000.0},
+                "processed_candles": 0,
+                "total_candles": 0,
+                "progress_pct": 0.0,
+                "elapsed_seconds": 0.0,
+                "started_perf": None,
+                "created_at": "2026-12-01T00:00:00+00:00",
+                "finished_at": None,
+                "error": None,
+                "results": None,
+                "progress_snapshot": None,
+                "cancel_event": threading.Event(),
+                "future": None,
+            }
+            # Simulate queued future via a dummy cancellable object
+            class _FakeFuture:
+                def cancel(self):
+                    return True
+            runner._runs["pending_test"]["future"] = _FakeFuture()
+
+        cancel_pending = client.post("/backtesting/runs/pending_test/cancel")
+        assert cancel_pending.status_code == 200
+        assert cancel_pending.json()["status"] == "CANCELLED"
+        assert client.get("/backtesting/runs/pending_test/progress").json()["status"] == "CANCELLED"
+
+        # 4. Run to completion and verify cancelling COMPLETED run returns 409
+        strategy_ok = ScriptedTestStrategy()
+        registry_ok = StrategyRegistry()
+        registry_ok.register(strategy_ok)
+        runner_ok = BacktestRunner(data_directory=tmp_path, registry=registry_ok)
+        app.dependency_overrides[get_backtest_runner] = lambda: runner_ok
+        try:
+            r_done = client.post("/backtesting/runs", json=payload)
+            done_id = r_done.json()["run_id"]
+            deadline = time.perf_counter() + 5.0
+            st = r_done.json()
+            while st["status"] in ("PENDING", "RUNNING") and time.perf_counter() < deadline:
+                st = client.get(f"/backtesting/runs/{done_id}").json()
+                time.sleep(0.01)
+            assert st["status"] == "COMPLETED"
+            assert client.post(f"/backtesting/runs/{done_id}/cancel").status_code == 409
+        finally:
+            runner_ok.shutdown(wait=True)
+    finally:
+        release_run.set()
         app.dependency_overrides.clear()
         runner.shutdown(wait=True)

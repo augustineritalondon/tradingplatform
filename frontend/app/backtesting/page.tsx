@@ -3,6 +3,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
 import EquityChart, { type EquityCurvePoint } from "./EquityChart";
+import MarketReplayChart, {
+  type ActiveTradeLevel,
+  type ReplayCandle,
+  type ReplayTradeMarker,
+} from "./MarketReplayChart";
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -49,7 +54,7 @@ type MetadataResponse = {
 
 type RunStatus = {
   run_id: string;
-  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
   processed_candles: number;
   total_candles: number;
   progress_pct: number;
@@ -85,6 +90,8 @@ type RunProgress = RunStatus & {
   losing_trades: number;
   win_rate: number;
   open_trades_count: number;
+  active_positions: ActiveTradeLevel[];
+  candles: ReplayCandle[];
   equity_curve: EquityCurvePoint[];
   recent_events: TradeActivityEvent[];
 };
@@ -149,6 +156,7 @@ type BacktestResults = {
   open_trades: TradeRecord[];
   pending_signals: TradeRecord[];
   rejected_trades: TradeRecord[];
+  candles: ReplayCandle[];
   equity_curve: EquityCurvePoint[];
 };
 
@@ -209,6 +217,7 @@ export default function BacktestingPage() {
   const [resultsError, setResultsError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [activeTab, setActiveTab] = useState<TradeTab>("closed");
 
   const mountedRef = useRef(true);
@@ -474,6 +483,7 @@ export default function BacktestingPage() {
     setResults(null);
     setResultsError(null);
     setResultsLoading(false);
+    setIsCancelling(false);
     fetchingResultsRunIdRef.current = null;
     fetchedResultsRunIdRef.current = null;
     setIsSubmitting(true);
@@ -518,6 +528,45 @@ export default function BacktestingPage() {
     }
   };
 
+  const handleStopBacktest = async () => {
+    if (!runStatus || isCancelling) return;
+    if (runStatus.status !== "PENDING" && runStatus.status !== "RUNNING") return;
+
+    const targetRunId = runStatus.run_id;
+    setIsCancelling(true);
+    setSubmitError(null);
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/backtesting/runs/${targetRunId}/cancel`,
+        { method: "POST" }
+      );
+      const body = await response.json();
+      if (!mountedRef.current || activeRunIdRef.current !== targetRunId) {
+        return;
+      }
+      if (!response.ok) {
+        const detail =
+          typeof body?.detail === "string"
+            ? body.detail
+            : `Failed to cancel backtest (${response.status})`;
+        throw new Error(detail);
+      }
+      setRunStatus(body as RunStatus);
+    } catch (err) {
+      if (!mountedRef.current || activeRunIdRef.current !== targetRunId) {
+        return;
+      }
+      setSubmitError(
+        err instanceof Error ? err.message : "Unable to cancel backtest run"
+      );
+    } finally {
+      if (mountedRef.current) {
+        setIsCancelling(false);
+      }
+    }
+  };
+
   const activeTrades: TradeRecord[] = useMemo(() => {
     if (!results) return [];
     switch (activeTab) {
@@ -535,6 +584,81 @@ export default function BacktestingPage() {
   const displayedEquityCurve: EquityCurvePoint[] = useMemo(() => {
     if (results) return results.equity_curve;
     return progressData?.equity_curve ?? [];
+  }, [results, progressData]);
+
+  const displayedCandles: ReplayCandle[] = useMemo(() => {
+    if (results) return results.candles ?? [];
+    return progressData?.candles ?? [];
+  }, [results, progressData]);
+
+  const displayedMarkers: ReplayTradeMarker[] = useMemo(() => {
+    if (results) {
+      const markers: ReplayTradeMarker[] = [];
+      for (const t of results.closed_trades) {
+        if (t.entry_timestamp && t.entry_price !== null) {
+          markers.push({
+            trade_id: t.trade_id,
+            event_type: "ENTRY",
+            direction: t.direction,
+            price: t.entry_price,
+            timestamp: t.entry_timestamp,
+          });
+        }
+        if (t.exit_timestamp && t.exit_price !== null) {
+          markers.push({
+            trade_id: t.trade_id,
+            event_type: "EXIT",
+            direction: t.direction,
+            price: t.exit_price,
+            timestamp: t.exit_timestamp,
+            exit_reason: t.exit_reason,
+          });
+        }
+      }
+      for (const t of results.open_trades) {
+        if (t.entry_timestamp && t.entry_price !== null) {
+          markers.push({
+            trade_id: t.trade_id,
+            event_type: "ENTRY",
+            direction: t.direction,
+            price: t.entry_price,
+            timestamp: t.entry_timestamp,
+          });
+        }
+      }
+      return markers;
+    }
+
+    return (progressData?.recent_events ?? [])
+      .filter((ev) => Boolean(ev.timestamp))
+      .map((ev) => ({
+        trade_id: ev.trade_id,
+        event_type: ev.event_type,
+        direction: ev.direction,
+        price: ev.price,
+        timestamp: ev.timestamp!,
+        exit_reason: ev.exit_reason,
+      }));
+  }, [results, progressData]);
+
+  const displayedActivePositions: ActiveTradeLevel[] = useMemo(() => {
+    if (results) {
+      return results.open_trades
+        .filter(
+          (t) =>
+            t.entry_price !== null &&
+            t.stop_loss !== null &&
+            t.take_profit !== null
+        )
+        .map((t) => ({
+          trade_id: t.trade_id,
+          direction: t.direction,
+          entry_price: t.entry_price!,
+          stop_loss: t.stop_loss!,
+          take_profit: t.take_profit!,
+        }));
+    }
+    return progressData?.active_positions ?? [];
   }, [results, progressData]);
 
   const liveBalance = results
@@ -878,6 +1002,8 @@ export default function BacktestingPage() {
                           ? "bg-emerald-500/15 text-emerald-400"
                           : runStatus.status === "FAILED"
                           ? "bg-red-500/15 text-red-400"
+                          : runStatus.status === "CANCELLED"
+                          ? "bg-amber-500/15 text-amber-300"
                           : "bg-blue-500/15 text-blue-400"
                       }`}
                     >
@@ -886,14 +1012,28 @@ export default function BacktestingPage() {
                   )}
                 </div>
 
-                {runStatus && (
-                  <div className="text-xs text-gray-400">
-                    {runStatus.processed_candles.toLocaleString()} /{" "}
-                    {runStatus.total_candles.toLocaleString()} M1 candles (
-                    {runStatus.progress_pct.toFixed(1)}%) ·{" "}
-                    {runStatus.elapsed_seconds.toFixed(1)}s
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  {runStatus && (
+                    <div className="text-xs text-gray-400">
+                      {runStatus.processed_candles.toLocaleString()} /{" "}
+                      {runStatus.total_candles.toLocaleString()} M1 candles (
+                      {runStatus.progress_pct.toFixed(1)}%) ·{" "}
+                      {runStatus.elapsed_seconds.toFixed(1)}s
+                    </div>
+                  )}
+                  {runStatus &&
+                    (runStatus.status === "PENDING" ||
+                      runStatus.status === "RUNNING") && (
+                      <button
+                        type="button"
+                        disabled={isCancelling}
+                        onClick={() => void handleStopBacktest()}
+                        className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isCancelling ? "Stopping..." : "Stop Backtest"}
+                      </button>
+                    )}
+                </div>
               </div>
 
               {runStatus &&
@@ -931,6 +1071,12 @@ export default function BacktestingPage() {
                 </div>
               )}
 
+              {runStatus?.status === "CANCELLED" && (
+                <p className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+                  Backtest cancelled. Last recorded progress snapshot is preserved below.
+                </p>
+              )}
+
               {runStatus?.status === "COMPLETED" &&
                 resultsLoading &&
                 !resultsError && (
@@ -960,6 +1106,8 @@ export default function BacktestingPage() {
                   ? progressData?.current_timestamp
                     ? `Simulating ${formatTimestamp(progressData.current_timestamp)}...`
                     : "Backtest still running..."
+                  : runStatus?.status === "CANCELLED"
+                  ? "Backtest cancelled"
                   : runStatus?.status === "COMPLETED" && resultsLoading
                   ? "Backtest completed — loading results..."
                   : runStatus?.status === "COMPLETED" && resultsError
@@ -1103,6 +1251,49 @@ export default function BacktestingPage() {
                 </p>
               </div>
             </div>
+          </section>
+
+          {/* Market Replay Candlestick Chart */}
+          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-semibold">
+                  Market Replay Candlestick Chart{" "}
+                  <span className="ml-2 text-xs font-normal text-gray-400">
+                    M1 OHLC · Entry/Exit Markers · Active SL/TP Levels
+                  </span>
+                </h2>
+                <p className="mt-1 text-sm text-gray-400">
+                  Follow historical M1 price candles with simulated BUY/SELL
+                  entries, exits, and active stop-loss / take-profit levels.
+                </p>
+              </div>
+            </div>
+
+            {displayedCandles.length > 0 ? (
+              <MarketReplayChart
+                symbol={symbol || "Volatility 25 Index"}
+                candles={displayedCandles}
+                markers={displayedMarkers}
+                activePositions={displayedActivePositions}
+                currentTimestamp={
+                  results
+                    ? displayedCandles[displayedCandles.length - 1]?.timestamp
+                    : progressData?.current_timestamp
+                }
+              />
+            ) : (
+              <div className="flex h-[320px] flex-col items-center justify-center rounded-lg border border-dashed border-white/10 bg-[#080d18]">
+                <p className="text-sm font-medium text-gray-300">
+                  {isRunActive
+                    ? "Loading historical candles for replay..."
+                    : "No market replay candles yet"}
+                </p>
+                <p className="mt-1 text-xs text-gray-500">
+                  Run a backtest to watch M1 candlesticks and trade executions.
+                </p>
+              </div>
+            )}
           </section>
 
           {/* Equity Chart */}

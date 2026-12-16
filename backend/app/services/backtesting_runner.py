@@ -26,6 +26,7 @@ from app.services.risk_manager import DEFAULT_RISK_CONFIG
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "backtesting"
 PROGRESS_PUBLISH_INTERVAL = 250
 MAX_RECENT_EVENTS = 50
+MAX_REPLAY_CANDLES = 500
 
 # Explicit, broker-verified symbol specifications. Never guess missing specs.
 VERIFIED_SYMBOL_SPECS: dict[str, dict[str, float]] = {
@@ -59,6 +60,14 @@ class BacktestNotReadyError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.error = error
+
+
+class BacktestConflictError(RuntimeError):
+    """Raised when a run cannot be cancelled because it is already terminal."""
+
+
+class _BacktestCancelled(Exception):
+    """Internal signal raised when an individual run is cancelled."""
 
 
 def _serialize_value(value: Any) -> Any:
@@ -271,7 +280,7 @@ class BacktestRunner:
                     (
                         rid
                         for rid, r in self._runs.items()
-                        if r["status"] in ("COMPLETED", "FAILED")
+                        if r["status"] in ("COMPLETED", "FAILED", "CANCELLED")
                     ),
                     None,
                 )
@@ -295,6 +304,7 @@ class BacktestRunner:
                 "error": None,
                 "results": None,
                 "progress_snapshot": None,
+                "cancel_event": threading.Event(),
                 "future": None,
             }
 
@@ -334,12 +344,20 @@ class BacktestRunner:
         started_perf = perf_counter()
         with self._lock:
             run = self._runs[run_id]
+            cancel_event: threading.Event = run["cancel_event"]
+            if cancel_event.is_set() or run["status"] == "CANCELLED":
+                run["status"] = "CANCELLED"
+                run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                run["error"] = None
+                return
             run["status"] = "RUNNING"
             run["started_perf"] = started_perf
 
         try:
             if self._shutdown_event.is_set():
                 raise RuntimeError("Backtest cancelled during shutdown")
+            if cancel_event.is_set():
+                raise _BacktestCancelled()
 
             start_dt = datetime.combine(start_date, time.min)
             end_exclusive = datetime.combine(
@@ -383,6 +401,9 @@ class BacktestRunner:
             replay.advance(start_dt, allow_trading=False)
 
             equity_curve: list[dict[str, Any]] = []
+            replay_candles: deque[dict[str, Any]] = deque(
+                maxlen=MAX_REPLAY_CANDLES
+            )
             recent_events: deque[dict[str, Any]] = deque(
                 maxlen=MAX_RECENT_EVENTS
             )
@@ -391,9 +412,18 @@ class BacktestRunner:
             for idx, candle in enumerate(tradable_m1, start=1):
                 if self._shutdown_event.is_set():
                     raise RuntimeError("Backtest cancelled during shutdown")
+                if cancel_event.is_set():
+                    raise _BacktestCancelled()
 
                 decision_time = candle["timestamp"] + timedelta(minutes=1)
                 step = replay.advance(decision_time)
+                replay_candles.append({
+                    "timestamp": candle["timestamp"].isoformat(),
+                    "open": float(candle["open"]),
+                    "high": float(candle["high"]),
+                    "low": float(candle["low"]),
+                    "close": float(candle["close"]),
+                })
                 exec_info = step.get("execution") or {}
                 acct = step.get("account")
 
@@ -470,6 +500,25 @@ class BacktestRunner:
                             if replay.execution is not None
                             else 0
                         ),
+                        "active_positions": [
+                            {
+                                "trade_id": t["trade_id"],
+                                "direction": t["direction"],
+                                "entry_price": t["entry_price"],
+                                "stop_loss": t["stop_loss"],
+                                "take_profit": t["take_profit"],
+                                "entry_timestamp": _serialize_value(
+                                    t["entry_timestamp"]
+                                ),
+                                "volume": t.get("volume"),
+                            }
+                            for t in (
+                                replay.execution.open_trades
+                                if replay.execution is not None
+                                else ()
+                            )
+                        ],
+                        "candles": list(replay_candles),
                         "equity_curve": list(equity_curve),
                         "recent_events": list(recent_events),
                     }
@@ -533,6 +582,7 @@ class BacktestRunner:
                 "open_trades": open_trades,
                 "pending_signals": pending_signals,
                 "rejected_trades": rejected_trades,
+                "candles": list(replay_candles),
                 "equity_curve": equity_curve,
             }
 
@@ -544,6 +594,15 @@ class BacktestRunner:
                 run["elapsed_seconds"] = elapsed_total
                 run["finished_at"] = datetime.now(timezone.utc).isoformat()
                 run["results"] = results_payload
+
+        except _BacktestCancelled:
+            elapsed_total = round(perf_counter() - started_perf, 3)
+            with self._lock:
+                run = self._runs[run_id]
+                run["status"] = "CANCELLED"
+                run["elapsed_seconds"] = elapsed_total
+                run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                run["error"] = None
 
         except Exception as exc:
             elapsed_total = round(perf_counter() - started_perf, 3)
@@ -619,6 +678,8 @@ class BacktestRunner:
                 "losing_trades": 0,
                 "win_rate": 0.0,
                 "open_trades_count": 0,
+                "active_positions": [],
+                "candles": [],
                 "equity_curve": [],
                 "recent_events": [],
             }
@@ -634,9 +695,33 @@ class BacktestRunner:
                 "finished_at": run["finished_at"],
                 "error": run["error"],
                 **snap,
+                "active_positions": list(snap.get("active_positions", ())),
+                "candles": list(snap.get("candles", ())),
                 "equity_curve": list(snap["equity_curve"]),
                 "recent_events": list(snap["recent_events"]),
             }
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BacktestNotFoundError(f"Unknown backtest run: {run_id}")
+
+            status = run["status"]
+            if status in ("COMPLETED", "FAILED", "CANCELLED"):
+                raise BacktestConflictError(
+                    f"Backtest run '{run_id}' cannot be cancelled because it is already {status}"
+                )
+
+            run["cancel_event"].set()
+            if status == "PENDING":
+                future = run.get("future")
+                if future is not None and future.cancel():
+                    run["status"] = "CANCELLED"
+                    run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                    run["error"] = None
+
+        return self.get_run_status(run_id)
 
     def shutdown(self, wait: bool = False) -> None:
         with self._lock:

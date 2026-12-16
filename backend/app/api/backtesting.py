@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.backtesting_runner import (
     BacktestCapacityError,
+    BacktestConflictError,
     BacktestNotFoundError,
     BacktestNotReadyError,
     BacktestRunner,
@@ -118,6 +119,25 @@ def read_backtesting_run_progress(
     except BacktestNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_backtesting_run(
+    run_id: str,
+    runner: BacktestRunner = Depends(get_backtest_runner),
+):
+    try:
+        return runner.cancel_run(run_id)
+    except BacktestNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except BacktestConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
 
