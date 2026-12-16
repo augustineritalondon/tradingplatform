@@ -11,6 +11,7 @@ const DEFAULT_SYMBOL = "Volatility 25 Index";
 const WATCHLIST_TIMEFRAME = "M15";
 const POLL_INTERVAL_MS = 5000;
 const STALE_THRESHOLD_SECONDS = 60;
+const TICK_STALE_THRESHOLD_SECONDS = 30;
 
 type HealthResponse = {
   status: string;
@@ -136,6 +137,21 @@ function getPositionDirection(pos: OpenPosition): string {
   return "—";
 }
 
+function getTickFreshness(
+  timestamp: string | null | undefined,
+  nowMs: number
+): { ageSeconds: number | null; isFresh: boolean } {
+  const tsMs = parseTimestampMs(timestamp);
+  if (tsMs === null) {
+    return { ageSeconds: null, isFresh: false };
+  }
+  const ageSeconds = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  return {
+    ageSeconds,
+    isFresh: ageSeconds <= TICK_STALE_THRESHOLD_SECONDS,
+  };
+}
+
 export default function Home() {
   const [symbol, setSymbol] = useState(DEFAULT_SYMBOL);
   const [backendHealthy, setBackendHealthy] = useState<boolean | null>(null);
@@ -157,150 +173,188 @@ export default function Home() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
+  const requestGenRef = useRef(0);
 
-  const fetchDashboardData = useCallback(async (activeSymbol: string) => {
-    const encoded = encodeURIComponent(activeSymbol);
-    const [
-      healthRes,
-      snapshotRes,
-      tickRes,
-      allTicksRes,
-      candlesRes,
-      historyRes,
-    ] = await Promise.allSettled([
-      fetch(`${API_BASE_URL}/health`, { cache: "no-store" }),
-      fetch(`${API_BASE_URL}/account/snapshot/${encoded}`, {
-        cache: "no-store",
-      }),
-      fetch(`${API_BASE_URL}/market/tick/${encoded}`, { cache: "no-store" }),
-      fetch(`${API_BASE_URL}/market/ticks`, { cache: "no-store" }),
-      fetch(
-        `${API_BASE_URL}/market/candles/${encoded}/${WATCHLIST_TIMEFRAME}`,
-        { cache: "no-store" }
-      ),
-      fetch(`${API_BASE_URL}/execution/history`, { cache: "no-store" }),
-    ]);
+  const fetchDashboardData = useCallback(
+    async (activeSymbol: string, gen: number, signal: AbortSignal) => {
+      const isStaleRequest = () =>
+        !mountedRef.current || requestGenRef.current !== gen || signal.aborted;
 
-    if (!mountedRef.current) return;
+      const encoded = encodeURIComponent(activeSymbol);
+      const [
+        healthRes,
+        snapshotRes,
+        tickRes,
+        allTicksRes,
+        candlesRes,
+        historyRes,
+      ] = await Promise.allSettled([
+        fetch(`${API_BASE_URL}/health`, { cache: "no-store", signal }),
+        fetch(`${API_BASE_URL}/account/snapshot/${encoded}`, {
+          cache: "no-store",
+          signal,
+        }),
+        fetch(`${API_BASE_URL}/market/tick/${encoded}`, {
+          cache: "no-store",
+          signal,
+        }),
+        fetch(`${API_BASE_URL}/market/ticks`, { cache: "no-store", signal }),
+        fetch(
+          `${API_BASE_URL}/market/candles/${encoded}/${WATCHLIST_TIMEFRAME}`,
+          { cache: "no-store", signal }
+        ),
+        fetch(`${API_BASE_URL}/execution/history`, {
+          cache: "no-store",
+          signal,
+        }),
+      ]);
 
-    // 1. Backend health
-    if (healthRes.status === "fulfilled" && healthRes.value.ok) {
-      try {
-        const healthData: HealthResponse = await healthRes.value.json();
-        if (!mountedRef.current) return;
-        setBackendHealthy(healthData.status === "healthy");
-        setBackendError(null);
-      } catch {
-        setBackendHealthy(false);
-        setBackendError("Invalid backend health response");
-      }
-    } else {
-      setBackendHealthy(false);
-      setBackendError("Backend API is unreachable");
-    }
+      if (isStaleRequest()) return;
 
-    // 2. Account snapshot
-    if (snapshotRes.status === "fulfilled" && snapshotRes.value.ok) {
-      try {
-        const snapJson = await snapshotRes.value.json();
-        if (!mountedRef.current) return;
-        if (snapJson.success && snapJson.data) {
-          setSnapshot(snapJson.data as AccountSnapshot);
-          setSnapshotError(null);
-        } else {
-          setSnapshot(null);
-          setSnapshotError(
-            snapJson.message || "No MT5 account snapshot available"
-          );
+      // 1. Backend health
+      if (healthRes.status === "fulfilled" && healthRes.value.ok) {
+        try {
+          const healthData: HealthResponse = await healthRes.value.json();
+          if (isStaleRequest()) return;
+          setBackendHealthy(healthData.status === "healthy");
+          setBackendError(null);
+        } catch {
+          if (isStaleRequest()) return;
+          setBackendHealthy(false);
+          setBackendError("Invalid backend health response");
         }
-      } catch {
-        setSnapshot(null);
-        setSnapshotError("Invalid account snapshot response");
+      } else {
+        if (isStaleRequest()) return;
+        setBackendHealthy(false);
+        setBackendError("Backend API is unreachable");
       }
-    } else {
-      setSnapshot(null);
-      setSnapshotError("Unable to fetch account snapshot");
-    }
 
-    // 3. Symbol tick
-    if (tickRes.status === "fulfilled" && tickRes.value.ok) {
-      try {
-        const tickJson = await tickRes.value.json();
-        if (!mountedRef.current) return;
-        setTick(tickJson.success && tickJson.data ? tickJson.data : null);
-      } catch {
+      // 2. Account snapshot
+      if (snapshotRes.status === "fulfilled" && snapshotRes.value.ok) {
+        try {
+          const snapJson = await snapshotRes.value.json();
+          if (isStaleRequest()) return;
+          if (snapJson.success && snapJson.data) {
+            setSnapshot(snapJson.data as AccountSnapshot);
+            setSnapshotError(null);
+          } else {
+            setSnapshot(null);
+            setSnapshotError(
+              snapJson.message || "No MT5 account snapshot available"
+            );
+          }
+        } catch {
+          if (isStaleRequest()) return;
+          setSnapshot(null);
+          setSnapshotError("Invalid account snapshot response");
+        }
+      } else {
+        if (isStaleRequest()) return;
+        setSnapshot(null);
+        setSnapshotError("Unable to fetch account snapshot");
+      }
+
+      // 3. Symbol tick
+      if (tickRes.status === "fulfilled" && tickRes.value.ok) {
+        try {
+          const tickJson = await tickRes.value.json();
+          if (isStaleRequest()) return;
+          setTick(tickJson.success && tickJson.data ? tickJson.data : null);
+        } catch {
+          if (isStaleRequest()) return;
+          setTick(null);
+        }
+      } else {
+        if (isStaleRequest()) return;
         setTick(null);
       }
-    } else {
-      setTick(null);
-    }
 
-    // 4. All ticks for watchlist
-    if (allTicksRes.status === "fulfilled" && allTicksRes.value.ok) {
-      try {
-        const ticksJson = await allTicksRes.value.json();
-        if (!mountedRef.current) return;
-        setAllTicks(
-          ticksJson.success && ticksJson.data ? ticksJson.data : {}
-        );
-      } catch {
+      // 4. All ticks for watchlist
+      if (allTicksRes.status === "fulfilled" && allTicksRes.value.ok) {
+        try {
+          const ticksJson = await allTicksRes.value.json();
+          if (isStaleRequest()) return;
+          setAllTicks(
+            ticksJson.success && ticksJson.data ? ticksJson.data : {}
+          );
+        } catch {
+          if (isStaleRequest()) return;
+          setAllTicks({});
+        }
+      } else {
+        if (isStaleRequest()) return;
         setAllTicks({});
       }
-    } else {
-      setAllTicks({});
-    }
 
-    // 5. Recent candles
-    if (candlesRes.status === "fulfilled" && candlesRes.value.ok) {
-      try {
-        const candleJson = await candlesRes.value.json();
-        if (!mountedRef.current) return;
-        setCandles(
-          candleJson.success && Array.isArray(candleJson.candles)
-            ? candleJson.candles
-            : []
-        );
-      } catch {
+      // 5. Recent candles (backend returns { success: true, data: { candles: [...] } })
+      if (candlesRes.status === "fulfilled" && candlesRes.value.ok) {
+        try {
+          const candleJson = await candlesRes.value.json();
+          if (isStaleRequest()) return;
+          const nextCandles =
+            candleJson.success &&
+            candleJson.data &&
+            Array.isArray(candleJson.data.candles)
+              ? candleJson.data.candles
+              : [];
+          setCandles(nextCandles);
+        } catch {
+          if (isStaleRequest()) return;
+          setCandles([]);
+        }
+      } else {
+        if (isStaleRequest()) return;
         setCandles([]);
       }
-    } else {
-      setCandles([]);
-    }
 
-    // 6. Execution history
-    if (historyRes.status === "fulfilled" && historyRes.value.ok) {
-      try {
-        const histJson = await historyRes.value.json();
-        if (!mountedRef.current) return;
-        if (histJson.success && Array.isArray(histJson.history)) {
-          setExecutionHistory(histJson.history.slice(0, 8));
-          setHistoryError(null);
-        } else {
+      // 6. Execution history
+      if (historyRes.status === "fulfilled" && historyRes.value.ok) {
+        try {
+          const histJson = await historyRes.value.json();
+          if (isStaleRequest()) return;
+          if (histJson.success && Array.isArray(histJson.history)) {
+            setExecutionHistory(histJson.history.slice(0, 8));
+            setHistoryError(null);
+          } else {
+            setExecutionHistory([]);
+            setHistoryError("No execution history returned");
+          }
+        } catch {
+          if (isStaleRequest()) return;
           setExecutionHistory([]);
-          setHistoryError("No execution history returned");
+          setHistoryError("Invalid execution history response");
         }
-      } catch {
+      } else {
+        if (isStaleRequest()) return;
         setExecutionHistory([]);
-        setHistoryError("Invalid execution history response");
+        setHistoryError("Unable to fetch execution history");
       }
-    } else {
-      setExecutionHistory([]);
-      setHistoryError("Unable to fetch execution history");
-    }
 
-    setNowMs(Date.now());
-    setLastRefreshed(new Date().toLocaleTimeString());
-    setLoading(false);
-  }, []);
+      if (isStaleRequest()) return;
+      setNowMs(Date.now());
+      setLastRefreshed(new Date().toLocaleTimeString());
+      setLoading(false);
+    },
+    []
+  );
 
   useEffect(() => {
     mountedRef.current = true;
+    const gen = ++requestGenRef.current;
+    const controller = new AbortController();
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const runLoop = async () => {
-      await fetchDashboardData(symbol);
-      if (cancelled || !mountedRef.current) return;
+      await fetchDashboardData(symbol, gen, controller.signal);
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        requestGenRef.current !== gen ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       timerId = setTimeout(() => {
         void runLoop();
       }, POLL_INTERVAL_MS);
@@ -310,6 +364,8 @@ export default function Home() {
 
     return () => {
       cancelled = true;
+      requestGenRef.current += 1;
+      controller.abort();
       mountedRef.current = false;
       if (timerId !== null) {
         clearTimeout(timerId);
@@ -368,6 +424,11 @@ export default function Home() {
     tick && Number.isFinite(tick.ask) && Number.isFinite(tick.bid)
       ? tick.ask - tick.bid
       : null;
+
+  const tickFreshness = useMemo(
+    () => (tick ? getTickFreshness(tick.timestamp, nowMs) : null),
+    [tick, nowMs]
+  );
 
   return (
     <main className="min-h-screen bg-[#090e19] text-slate-100">
@@ -563,14 +624,29 @@ export default function Home() {
               {tick || candles.length > 0 ? (
                 <div className="mt-5 grid gap-4 sm:grid-cols-3">
                   <div className="rounded-lg border border-white/[0.06] bg-[#0c1422] p-4">
-                    <p className="text-xs text-slate-400">Bid / Ask</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs text-slate-400">Bid / Ask</p>
+                      {tick && tickFreshness && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            tickFreshness.isFresh
+                              ? "bg-emerald-500/15 text-emerald-400"
+                              : "bg-amber-500/15 text-amber-300"
+                          }`}
+                        >
+                          {tickFreshness.isFresh
+                            ? `Fresh (${tickFreshness.ageSeconds}s)`
+                            : `Stale (${tickFreshness.ageSeconds ?? "?"}s)`}
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-2 font-mono text-lg font-semibold text-white">
                       {tick ? `${formatPrice(tick.bid)} / ${formatPrice(tick.ask)}` : "—"}
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500">
                       {tick
                         ? `Tick: ${formatTimestamp(tick.timestamp)}`
-                        : "No live tick"}
+                        : "No tick data available"}
                     </p>
                   </div>
 
@@ -766,13 +842,13 @@ export default function Home() {
               )}
             </div>
 
-            {/* Live Market Feed Watchlist */}
+            {/* Market Ticks Watchlist */}
             <div className="rounded-xl border border-white/[0.07] bg-[#111a29] p-5">
               <div className="flex items-center justify-between">
                 <div>
-                  <h3 className="font-semibold">Live Market Ticks</h3>
+                  <h3 className="font-semibold">Market Ticks</h3>
                   <p className="mt-1 text-xs text-slate-400">
-                    Instruments currently reporting via /market/ticks
+                    Retained ticks via /market/ticks (fresh within {TICK_STALE_THRESHOLD_SECONDS}s)
                   </p>
                 </div>
                 <span className="text-xs text-slate-400">
@@ -783,7 +859,7 @@ export default function Home() {
               {Object.keys(allTicks).length === 0 ? (
                 <div className="flex h-[170px] flex-col items-center justify-center text-center">
                   <p className="text-sm text-slate-300">
-                    No live market ticks received
+                    No market ticks received
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
                     Waiting for MT5 bridge tick updates.
@@ -791,29 +867,48 @@ export default function Home() {
                 </div>
               ) : (
                 <div className="mt-4 space-y-3">
-                  {Object.values(allTicks).map((item) => (
-                    <div
-                      key={item.symbol}
-                      className="flex items-center justify-between border-b border-white/[0.05] pb-3 last:border-0 last:pb-0"
-                    >
-                      <div>
-                        <p className="text-sm font-medium text-slate-200">
-                          {item.symbol}
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-slate-500">
-                          {formatTimestamp(item.timestamp)}
-                        </p>
+                  {Object.values(allTicks).map((item) => {
+                    const itemFreshness = getTickFreshness(
+                      item.timestamp,
+                      nowMs
+                    );
+                    return (
+                      <div
+                        key={item.symbol}
+                        className="flex items-center justify-between border-b border-white/[0.05] pb-3 last:border-0 last:pb-0"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <p className="text-sm font-medium text-slate-200">
+                              {item.symbol}
+                            </p>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                itemFreshness.isFresh
+                                  ? "bg-emerald-500/15 text-emerald-400"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {itemFreshness.isFresh
+                                ? `Fresh (${itemFreshness.ageSeconds}s)`
+                                : `Stale (${itemFreshness.ageSeconds ?? "?"}s)`}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-500">
+                            {formatTimestamp(item.timestamp)}
+                          </p>
+                        </div>
+                        <div className="text-right font-mono text-xs">
+                          <p className="text-slate-200">
+                            Bid {formatPrice(item.bid)}
+                          </p>
+                          <p className="mt-0.5 text-slate-400">
+                            Ask {formatPrice(item.ask)}
+                          </p>
+                        </div>
                       </div>
-                      <div className="text-right font-mono text-xs">
-                        <p className="text-slate-200">
-                          Bid {formatPrice(item.bid)}
-                        </p>
-                        <p className="mt-0.5 text-slate-400">
-                          Ask {formatPrice(item.ask)}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
