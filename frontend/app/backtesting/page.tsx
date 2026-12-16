@@ -17,6 +17,8 @@ type StrategyOption = {
   display_name: string;
   required_timeframes: string[];
   decision_timeframe: string;
+  supported_entry_timeframes?: string[];
+  default_entry_timeframe?: string;
 };
 
 type SymbolSpec = {
@@ -199,6 +201,7 @@ export default function BacktestingPage() {
   const [metadataError, setMetadataError] = useState<string | null>(null);
 
   const [strategyId, setStrategyId] = useState("");
+  const [entryTimeframe, setEntryTimeframe] = useState("M5");
   const [symbol, setSymbol] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -236,11 +239,14 @@ export default function BacktestingPage() {
     setMetadata(data);
 
     if (data.strategies.length > 0) {
-      setStrategyId((prev) =>
-        data.strategies.some((s) => s.strategy_id === prev)
-          ? prev
-          : data.strategies[0].strategy_id
-      );
+      const nextId = data.strategies.some((s) => s.strategy_id === strategyId)
+        ? strategyId
+        : data.strategies[0].strategy_id;
+      setStrategyId(nextId);
+      const matched = data.strategies.find((s) => s.strategy_id === nextId);
+      if (matched?.default_entry_timeframe) {
+        setEntryTimeframe(matched.default_entry_timeframe);
+      }
     }
     if (data.instruments.length > 0) {
       const firstInst = data.instruments[0];
@@ -494,6 +500,9 @@ export default function BacktestingPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           strategy_id: strategyId,
+          entry_timeframe: selectedStrategy?.supported_entry_timeframes?.length
+            ? entryTimeframe
+            : undefined,
           symbol,
           start_date: startDate,
           end_date: endDate,
@@ -753,11 +762,17 @@ export default function BacktestingPage() {
                 <div className="rounded-lg border border-white/10 bg-[#080d18] px-3 py-2 text-xs text-gray-400">
                   Decision TF:{" "}
                   <span className="font-medium text-white">
-                    {selectedStrategy.decision_timeframe}
+                    {selectedStrategy.supported_entry_timeframes?.length
+                      ? entryTimeframe
+                      : selectedStrategy.decision_timeframe}
                   </span>{" "}
                   · Required:{" "}
                   <span className="font-medium text-white">
-                    {selectedStrategy.required_timeframes.join(", ")}
+                    {selectedStrategy.supported_entry_timeframes?.length
+                      ? entryTimeframe === "M15"
+                        ? "M15, H4"
+                        : "M5, M15, H4"
+                      : selectedStrategy.required_timeframes.join(", ")}
                   </span>
                 </div>
               )}
@@ -786,6 +801,27 @@ export default function BacktestingPage() {
                     ))}
                   </select>
                 </div>
+
+                {selectedStrategy?.supported_entry_timeframes &&
+                  selectedStrategy.supported_entry_timeframes.length > 0 && (
+                    <div>
+                      <label className="mb-2 block text-sm text-gray-400">
+                        SMC Entry Mode
+                      </label>
+                      <select
+                        value={entryTimeframe}
+                        onChange={(e) => setEntryTimeframe(e.target.value)}
+                        disabled={isRunActive}
+                        className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
+                      >
+                        {selectedStrategy.supported_entry_timeframes.map((tf) => (
+                          <option key={tf} value={tf}>
+                            {tf} Entry
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
                 <div>
                   <label className="mb-2 block text-sm text-gray-400">
@@ -1093,9 +1129,16 @@ export default function BacktestingPage() {
               <h2 className="text-base font-semibold">
                 Performance Overview{" "}
                 {results && (
-                  <span className="ml-2 rounded border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-400">
-                    {results.mode}
-                  </span>
+                  <>
+                    <span className="ml-2 rounded border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-400">
+                      {results.mode}
+                    </span>
+                    {typeof results.config?.entry_timeframe === "string" && (
+                      <span className="ml-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-300">
+                        {results.config.entry_timeframe} Entry
+                      </span>
+                    )}
+                  </>
                 )}
               </h2>
               <span className="text-xs text-gray-500">

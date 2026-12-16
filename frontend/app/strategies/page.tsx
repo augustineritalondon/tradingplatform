@@ -1,8 +1,11 @@
 
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
+
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 const strategies = [
   {
@@ -11,8 +14,8 @@ const strategies = [
     category: "Smart Money Concepts",
     status: "Available",
     description:
-      "Combines multi-timeframe market structure, liquidity, order blocks and fair value gaps to identify potential trade opportunities.",
-    timeframes: ["H4", "H1", "M15", "M5", "M1"],
+      "Uses H4 for sole directional bias and configurable M15 or M5 entry modes with market structure, liquidity, order blocks and fair value gaps.",
+    timeframes: ["H4", "M15", "M5"],
     indicators: [
       "EMA 20",
       "EMA 50",
@@ -30,10 +33,10 @@ const strategies = [
       "Inducement",
     ],
     entryConditions: [
-      "H4 and H1 must establish a directional market bias.",
-      "M15 must identify a valid setup using market structure and liquidity.",
-      "M5 must confirm the setup with structural confirmation and price interaction with a valid zone.",
-      "M1 must satisfy entry confirmation conditions.",
+      "H4 solely establishes the directional market bias (BULLISH, BEARISH, or NEUTRAL).",
+      "M15 identifies a valid SMC setup aligned with H4 bias using structure, liquidity, and zones.",
+      "In M15 Entry mode, M15 generates the entry signal directly upon M15 candle close.",
+      "In M5 Entry mode, M5 must confirm the setup with structure, indicators, and zone interaction before generating the entry signal.",
       "Risk management checks must approve the trade.",
     ],
     exitConditions: [
@@ -104,6 +107,86 @@ const strategies = [
 export default function StrategiesPage() {
   const [selectedId, setSelectedId] = useState("smc");
   const [activatedId, setActivatedId] = useState<string | null>(null);
+
+  const [savedEntryTimeframe, setSavedEntryTimeframe] = useState<"M15" | "M5" | null>(null);
+  const [entryTimeframe, setEntryTimeframe] = useState<"M15" | "M5">("M5");
+  const [isLoadingConfig, setIsLoadingConfig] = useState<boolean>(true);
+  const [isSavingConfig, setIsSavingConfig] = useState<boolean>(false);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [configSuccess, setConfigSuccess] = useState<string | null>(null);
+
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/strategy/config`, {
+          signal: controller.signal,
+        });
+        const json = await res.json();
+        if (!isMountedRef.current || controller.signal.aborted) return;
+        if (!res.ok || !json?.success || !json?.config?.entry_timeframe) {
+          setConfigError(json?.detail || json?.message || "Failed to load strategy configuration.");
+          return;
+        }
+        const tf = json.config.entry_timeframe === "M15" ? "M15" : "M5";
+        setSavedEntryTimeframe(tf);
+        setEntryTimeframe(tf);
+        setConfigError(null);
+      } catch (err) {
+        if (controller.signal.aborted || !isMountedRef.current) return;
+        setConfigError(
+          err instanceof Error ? err.message : "Failed to connect to strategy configuration API."
+        );
+      } finally {
+        if (isMountedRef.current && !controller.signal.aborted) {
+          setIsLoadingConfig(false);
+        }
+      }
+    }, 0);
+
+    return () => {
+      isMountedRef.current = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, []);
+
+  async function handleSaveEntryTimeframe() {
+    if (isSavingConfig || isLoadingConfig || entryTimeframe === savedEntryTimeframe) return;
+    setIsSavingConfig(true);
+    setConfigError(null);
+    setConfigSuccess(null);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/strategy/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entry_timeframe: entryTimeframe }),
+      });
+      const json = await res.json();
+      if (!isMountedRef.current) return;
+      if (!res.ok || !json?.success || !json?.config?.entry_timeframe) {
+        setConfigError(json?.detail || json?.message || "Failed to save entry timeframe.");
+        return;
+      }
+      const savedTf = json.config.entry_timeframe === "M15" ? "M15" : "M5";
+      setSavedEntryTimeframe(savedTf);
+      setEntryTimeframe(savedTf);
+      setConfigSuccess(`Saved entry timeframe: ${savedTf} Entry.`);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setConfigError(
+        err instanceof Error ? err.message : "Network error while saving strategy configuration."
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setIsSavingConfig(false);
+      }
+    }
+  }
 
   const selectedStrategy = strategies.find(
     (strategy) => strategy.id === selectedId
@@ -319,6 +402,105 @@ export default function StrategiesPage() {
                     ))}
                   </div>
                 </div>
+
+                {selectedStrategy.id === "smc" && (
+                  <div className="mt-8 border-t border-white/[0.07] pt-7">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold">Entry Timeframe</h3>
+                        <p className="mt-1 text-xs text-gray-400">
+                          Choose whether SMC entries are generated directly on M15 or confirmed on M5.
+                        </p>
+                      </div>
+                      <span className="rounded-full border border-blue-500/20 bg-blue-500/10 px-2.5 py-1 text-xs text-blue-300">
+                        {isLoadingConfig
+                          ? "Loading..."
+                          : savedEntryTimeframe
+                          ? `Saved: ${savedEntryTimeframe} Entry`
+                          : "Unavailable"}
+                      </span>
+                    </div>
+
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                      {[
+                        {
+                          value: "M15" as const,
+                          title: "M15 Entry",
+                          description:
+                            "H4 sets directional bias; M15 evaluates SMC setup and generates the entry signal directly on M15 close.",
+                        },
+                        {
+                          value: "M5" as const,
+                          title: "M5 Entry",
+                          description:
+                            "H4 sets directional bias; M15 identifies the SMC setup and M5 confirms structure, indicators, and zone before entry.",
+                        },
+                      ].map((mode) => (
+                        <button
+                          key={mode.value}
+                          type="button"
+                          disabled={isLoadingConfig || isSavingConfig}
+                          onClick={() => {
+                            setConfigSuccess(null);
+                            setEntryTimeframe(mode.value);
+                          }}
+                          className={`rounded-xl border p-4 text-left transition disabled:opacity-50 ${
+                            entryTimeframe === mode.value
+                              ? "border-blue-500/50 bg-blue-500/[0.08]"
+                              : "border-white/[0.07] bg-[#0b1220] hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-sm font-semibold text-white">
+                              {mode.title}
+                            </span>
+                            <span
+                              className={`h-3.5 w-3.5 rounded-full border-2 ${
+                                entryTimeframe === mode.value
+                                  ? "border-blue-400 bg-blue-400"
+                                  : "border-gray-600"
+                              }`}
+                            />
+                          </div>
+                          <p className="mt-2 text-xs leading-5 text-gray-400">
+                            {mode.description}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+
+                    {configError && (
+                      <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                        {configError}
+                      </div>
+                    )}
+
+                    {configSuccess && (
+                      <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+                        {configSuccess}
+                      </div>
+                    )}
+
+                    <div className="mt-4 flex items-center justify-between gap-3">
+                      <span className="text-xs text-gray-500">
+                        Applies to production strategy analysis and default backtest mode.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          isLoadingConfig ||
+                          isSavingConfig ||
+                          savedEntryTimeframe === null ||
+                          entryTimeframe === savedEntryTimeframe
+                        }
+                        onClick={handleSaveEntryTimeframe}
+                        className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/40 disabled:text-white/60"
+                      >
+                        {isSavingConfig ? "Saving..." : "Save Entry Mode"}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-8 rounded-xl border border-white/[0.08] bg-[#0b1220] p-5">
                   <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">

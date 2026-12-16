@@ -35,38 +35,28 @@ def analyze_market(
 def determine_market_bias(
     indicator_data: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
+    if "H4" not in indicator_data:
+        return {
+            "success": False,
+            "message": "Missing indicator data for H4",
+            "bias": "NEUTRAL",
+        }
 
-    required_timeframes = ["H4", "H1"]
+    h4_indicators = indicator_data["H4"]
+    if h4_indicators.get("ema20") is None or h4_indicators.get("ema50") is None:
+        return {
+            "success": False,
+            "message": "Missing EMA values for H4",
+            "bias": "NEUTRAL",
+        }
 
-    for timeframe in required_timeframes:
-        if timeframe not in indicator_data:
-            return {
-                "success": False,
-                "message": f"Missing indicator data for {timeframe}",
-                "bias": "NEUTRAL",
-            }
+    h4_ema20 = h4_indicators["ema20"]
+    h4_ema50 = h4_indicators["ema50"]
 
-        indicators = indicator_data[timeframe]
-
-        if indicators.get("ema20") is None or indicators.get("ema50") is None:
-            return {
-                "success": False,
-                "message": f"Missing EMA values for {timeframe}",
-                "bias": "NEUTRAL",
-            }
-
-    h4_ema20 = indicator_data["H4"]["ema20"]
-    h4_ema50 = indicator_data["H4"]["ema50"]
-
-    h1_ema20 = indicator_data["H1"]["ema20"]
-    h1_ema50 = indicator_data["H1"]["ema50"]
-
-    if h4_ema20 > h4_ema50 and h1_ema20 > h1_ema50:
+    if h4_ema20 > h4_ema50:
         bias = "BULLISH"
-
-    elif h4_ema20 < h4_ema50 and h1_ema20 < h1_ema50:
+    elif h4_ema20 < h4_ema50:
         bias = "BEARISH"
-
     else:
         bias = "NEUTRAL"
 
@@ -77,10 +67,6 @@ def determine_market_bias(
             "H4": {
                 "ema20": h4_ema20,
                 "ema50": h4_ema50,
-            },
-            "H1": {
-                "ema20": h1_ema20,
-                "ema50": h1_ema50,
             },
         },
     }
@@ -536,9 +522,18 @@ def analyze_strategy(
     symbol: str,
     indicator_data: dict[str, dict[str, Any]],
     smc_data: dict[str, dict[str, Any]],
+    entry_timeframe: str = "M5",
 ) -> dict[str, Any]:
+    if entry_timeframe not in ("M15", "M5"):
+        return {
+            "success": False,
+            "symbol": symbol,
+            "message": f"Unsupported entry timeframe: {entry_timeframe}",
+        }
 
-    required_timeframes = ["M1", "M5", "M15", "H1", "H4"]
+    required_timeframes = (
+        ["H4", "M15"] if entry_timeframe == "M15" else ["H4", "M15", "M5"]
+    )
 
     missing_indicators = [
         tf for tf in required_timeframes
@@ -554,18 +549,20 @@ def analyze_strategy(
         return {
             "success": False,
             "symbol": symbol,
+            "entry_timeframe": entry_timeframe,
             "message": "Incomplete strategy analysis data",
             "missing_indicators": missing_indicators,
             "missing_smc": missing_smc,
         }
 
-    # 1. Determine higher-timeframe market bias
+    # 1. Determine higher-timeframe market bias (H4 only)
     bias_result = determine_market_bias(indicator_data)
 
     if not bias_result["success"]:
         return {
             "success": False,
             "symbol": symbol,
+            "entry_timeframe": entry_timeframe,
             "message": bias_result["message"],
         }
 
@@ -581,6 +578,7 @@ def analyze_strategy(
         return {
             "success": False,
             "symbol": symbol,
+            "entry_timeframe": entry_timeframe,
             "market_bias": market_bias,
             "message": m15_result["message"],
         }
@@ -589,15 +587,32 @@ def analyze_strategy(
         return {
             "success": True,
             "symbol": symbol,
+            "entry_timeframe": entry_timeframe,
             "market_bias": market_bias,
             "m15_setup": m15_result,
             "m5_confirmation": None,
             "m1_entry": None,
             "trade_signal": "NO_TRADE",
-            "message": "No valid M15 setup identified",
+            "message": m15_result.get("message", "No valid M15 setup identified"),
         }
 
-    # 3. Confirm setup using M5
+    direction = "BUY" if m15_result["setup"] == "POTENTIAL_BUY" else "SELL"
+
+    # Mode A: M15 Entry (M5 confirmation is not required)
+    if entry_timeframe == "M15":
+        return {
+            "success": True,
+            "symbol": symbol,
+            "entry_timeframe": "M15",
+            "market_bias": market_bias,
+            "m15_setup": m15_result,
+            "m5_confirmation": None,
+            "m1_entry": None,
+            "trade_signal": direction,
+            "message": "M15 entry conditions satisfied",
+        }
+
+    # Mode B: M5 Entry (M5 confirmation required)
     m5_result = confirm_m5_setup(
         setup=m15_result["setup"],
         m5_smc=smc_data["M5"],
@@ -608,42 +623,24 @@ def analyze_strategy(
         return {
             "success": True,
             "symbol": symbol,
+            "entry_timeframe": "M5",
             "market_bias": market_bias,
             "m15_setup": m15_result,
             "m5_confirmation": m5_result,
             "m1_entry": None,
             "trade_signal": "NO_TRADE",
-            "message": "M5 confirmation failed",
+            "message": m5_result.get("message", "M5 confirmation failed"),
         }
 
-    # 4. Identify entry using M1
-    m1_result = identify_m1_entry(
-        m5_confirmation=m5_result,
-        m1_smc=smc_data["M1"],
-        m1_indicators=indicator_data["M1"],
-    )
-
-    if not m1_result["success"] or not m1_result["entry_ready"]:
-        return {
-            "success": True,
-            "symbol": symbol,
-            "market_bias": market_bias,
-            "m15_setup": m15_result,
-            "m5_confirmation": m5_result,
-            "m1_entry": m1_result,
-            "trade_signal": "NO_TRADE",
-            "message": "M1 entry conditions not satisfied",
-        }
-
-    # 5. Return consolidated strategy result
     return {
         "success": True,
         "symbol": symbol,
+        "entry_timeframe": "M5",
         "market_bias": market_bias,
         "m15_setup": m15_result,
         "m5_confirmation": m5_result,
-        "m1_entry": m1_result,
-        "trade_signal": m1_result["direction"],
-        "message": "Strategy conditions satisfied",
+        "m1_entry": None,
+        "trade_signal": direction,
+        "message": "M5 entry conditions satisfied",
     }
 

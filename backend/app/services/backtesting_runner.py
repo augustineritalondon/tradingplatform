@@ -17,10 +17,15 @@ from app.services.backtesting_data import TIMEFRAMES, load_historical_candles
 from app.services.backtesting_replay import BacktestingReplay
 from app.services.backtesting_strategy import (
     BacktestExecutionConfig,
+    BacktestingStrategy,
     DEFAULT_STRATEGY_REGISTRY,
     StrategyRegistry,
 )
 from app.services.risk_manager import DEFAULT_RISK_CONFIG
+from app.services.strategy_config_store import (
+    ALLOWED_ENTRY_TIMEFRAMES,
+    get_effective_strategy_config,
+)
 
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "backtesting"
@@ -92,14 +97,18 @@ def get_backtesting_metadata(
     strategies = []
     for strategy_id in active_registry.list_ids():
         strategy = active_registry.get(strategy_id)
-        strategies.append({
+        entry: dict[str, Any] = {
             "strategy_id": strategy.strategy_id,
             "display_name": STRATEGY_DISPLAY_NAMES.get(
                 strategy.strategy_id, strategy.strategy_id
             ),
             "required_timeframes": list(strategy.required_timeframes),
             "decision_timeframe": strategy.decision_timeframe,
-        })
+        }
+        if strategy.strategy_id == "smc":
+            entry["supported_entry_timeframes"] = list(ALLOWED_ENTRY_TIMEFRAMES)
+            entry["default_entry_timeframe"] = get_effective_strategy_config()["entry_timeframe"]
+        strategies.append(entry)
 
     instruments = []
     for symbol, spec in sorted(VERIFIED_SYMBOL_SPECS.items()):
@@ -196,6 +205,7 @@ class BacktestRunner:
         max_open_trades: int,
         max_trades_per_day: int,
         commission_per_lot: float = 0.0,
+        entry_timeframe: str | None = None,
     ) -> dict[str, Any]:
         if self._shutdown_event.is_set():
             raise BacktestCapacityError("Backtesting runner is shutting down")
@@ -208,6 +218,27 @@ class BacktestRunner:
             strategy = self.registry.get(strategy_id)
         except (KeyError, ValueError) as exc:
             raise ValueError(str(exc)) from exc
+
+        resolved_entry_tf: str | None = None
+        run_strategy: BacktestingStrategy | str = strategy.strategy_id
+        if strategy.strategy_id == "smc":
+            from app.services.backtesting_smc_strategy import SMCStrategy
+
+            resolved_entry_tf = (
+                entry_timeframe
+                if entry_timeframe is not None
+                else get_effective_strategy_config()["entry_timeframe"]
+            )
+            if resolved_entry_tf not in ALLOWED_ENTRY_TIMEFRAMES:
+                raise ValueError(
+                    f"entry_timeframe must be one of {list(ALLOWED_ENTRY_TIMEFRAMES)}"
+                )
+            strategy = SMCStrategy(entry_timeframe=resolved_entry_tf)
+            run_strategy = strategy
+        elif entry_timeframe is not None:
+            raise ValueError(
+                f"entry_timeframe is not configurable for strategy '{strategy.strategy_id}'"
+            )
 
         # Validate symbol against verified specifications and available CSVs.
         if symbol not in VERIFIED_SYMBOL_SPECS:
@@ -252,6 +283,8 @@ class BacktestRunner:
         run_id = uuid4().hex[:12]
         config_payload = {
             "strategy_id": strategy.strategy_id,
+            "entry_timeframe": resolved_entry_tf,
+            "decision_timeframe": strategy.decision_timeframe,
             "symbol": symbol,
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
@@ -312,7 +345,7 @@ class BacktestRunner:
                 future = self._executor.submit(
                     self._execute_run,
                     run_id,
-                    strategy_id=strategy.strategy_id,
+                    strategy_or_id=run_strategy,
                     required_tfs=required_tfs,
                     symbol=symbol,
                     start_date=start_date,
@@ -332,7 +365,7 @@ class BacktestRunner:
         self,
         run_id: str,
         *,
-        strategy_id: str,
+        strategy_or_id: BacktestingStrategy | str,
         required_tfs: tuple[str, ...],
         symbol: str,
         start_date: date,
@@ -391,7 +424,7 @@ class BacktestRunner:
             replay = BacktestingReplay(
                 timeframe_data=bounded_data,
                 symbol=symbol,
-                strategy=strategy_id,
+                strategy=strategy_or_id,
                 registry=self.registry,
                 execution_config=execution_config,
                 account_config=account_config,

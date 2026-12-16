@@ -52,13 +52,30 @@ class SMCStrategy(BacktestingStrategy):
     """Adapter for the existing multi-timeframe SMC strategy."""
 
     strategy_id = "smc"
-    required_timeframes = ("M1", "M5", "M15", "H1", "H4")
+    required_timeframes = ("M5", "M15", "H4")
     required_indicators = {
         timeframe: ("ema20", "ema50", "rsi", "atr")
         for timeframe in required_timeframes
     }
-    decision_timeframe = "M1"
+    decision_timeframe = "M5"
     exposes_smc_snapshot = True
+
+    def __init__(self, entry_timeframe: str = "M5"):
+        if entry_timeframe not in ("M15", "M5"):
+            raise ValueError(
+                f"Unsupported SMC entry_timeframe: {entry_timeframe!r}; expected 'M15' or 'M5'"
+            )
+        self.entry_timeframe = entry_timeframe
+        if entry_timeframe == "M15":
+            self.required_timeframes = ("M15", "H4")
+            self.decision_timeframe = "M15"
+        else:
+            self.required_timeframes = ("M5", "M15", "H4")
+            self.decision_timeframe = "M5"
+        self.required_indicators = {
+            timeframe: ("ema20", "ema50", "rsi", "atr")
+            for timeframe in self.required_timeframes
+        }
 
     def create_state(self) -> BacktestingSMCReplay:
         return BacktestingSMCReplay(timeframes=self.required_timeframes)
@@ -101,7 +118,12 @@ class SMCStrategy(BacktestingStrategy):
             timeframe: strategy_snapshot[timeframe]
             for timeframe in self.required_timeframes
         }
-        return analyze_strategy(symbol, indicator_data, smc_data)
+        return analyze_strategy(
+            symbol,
+            indicator_data,
+            smc_data,
+            entry_timeframe=self.entry_timeframe,
+        )
 
     def capture_trade_context(
         self,
@@ -110,30 +132,31 @@ class SMCStrategy(BacktestingStrategy):
         indicator_snapshots: dict[str, Any],
         strategy_snapshot: Any,
     ) -> tuple[dict[str, Any], dict[str, Any], Any]:
-        """Capture only the M5 ATR and M5 swings needed for deferred SL/TP."""
+        """Capture only the active entry-timeframe ATR and swings needed for deferred SL/TP."""
+        entry_tf = self.entry_timeframe
         captured_signal = copy.deepcopy(signal)
 
-        m5_ind = (
-            indicator_snapshots.get("M5")
+        tf_ind = (
+            indicator_snapshots.get(entry_tf)
             if isinstance(indicator_snapshots, dict)
             else None
         )
         captured_indicators = (
-            {"M5": {"atr": m5_ind.get("atr")}}
-            if isinstance(m5_ind, dict)
+            {entry_tf: {"atr": tf_ind.get("atr")}}
+            if isinstance(tf_ind, dict)
             else {}
         )
 
-        m5_smc = (
-            strategy_snapshot.get("M5")
+        tf_smc = (
+            strategy_snapshot.get(entry_tf)
             if isinstance(strategy_snapshot, dict)
             else None
         )
-        if isinstance(m5_smc, dict):
+        if isinstance(tf_smc, dict):
             converted_swings = tuple(
-                _convert_swings_for_stop_loss(m5_smc.get("swings", []))
+                _convert_swings_for_stop_loss(tf_smc.get("swings", []))
             )
-            captured_strategy: Any = {"M5": {"swings": converted_swings}}
+            captured_strategy: Any = {entry_tf: {"swings": converted_swings}}
         else:
             captured_strategy = None
 
@@ -161,26 +184,27 @@ class SMCStrategy(BacktestingStrategy):
                 "message": "Missing SMC snapshot for trade parameter generation",
             }
 
-        m5_smc = strategy_snapshot.get("M5")
-        m5_indicators = (
-            indicator_snapshots.get("M5")
+        entry_tf = self.entry_timeframe
+        tf_smc = strategy_snapshot.get(entry_tf)
+        tf_indicators = (
+            indicator_snapshots.get(entry_tf)
             if isinstance(indicator_snapshots, dict)
             else None
         )
-        if not isinstance(m5_smc, dict) or not isinstance(m5_indicators, dict):
+        if not isinstance(tf_smc, dict) or not isinstance(tf_indicators, dict):
             return {
                 "success": False,
-                "message": "Missing M5 SMC or indicator snapshot",
+                "message": f"Missing {entry_tf} SMC or indicator snapshot",
             }
 
         converted_swings = _convert_swings_for_stop_loss(
-            m5_smc.get("swings", [])
+            tf_smc.get("swings", [])
         )
         sl_result = generate_swing_stop_loss(
             smc_analysis={"swings": converted_swings},
             direction=direction,
             entry_price=entry_price,
-            atr=m5_indicators.get("atr"),
+            atr=tf_indicators.get("atr"),
             tick_size=execution_config.point_size,
         )
         if not sl_result.get("success"):

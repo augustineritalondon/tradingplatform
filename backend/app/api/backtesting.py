@@ -52,6 +52,7 @@ class CreateBacktestRunRequest(BaseModel):
     max_open_trades: int = Field(ge=1)
     max_trades_per_day: int = Field(ge=1)
     commission_per_lot: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    entry_timeframe: str | None = None
 
 
 @router.get("/metadata")
@@ -82,6 +83,7 @@ def create_backtesting_run(
             max_open_trades=payload.max_open_trades,
             max_trades_per_day=payload.max_trades_per_day,
             commission_per_lot=payload.commission_per_lot,
+            entry_timeframe=payload.entry_timeframe,
         )
     except ValueError as exc:
         raise HTTPException(

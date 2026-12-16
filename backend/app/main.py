@@ -1,5 +1,6 @@
 from app.services.trade_engine import analyze_trade_opportunity
 from app.services.risk_config_store import get_effective_risk_config
+from app.services.strategy_config_store import get_effective_strategy_config
 from app.services.smc_engine import analyze_smc
 from app.services.multi_timeframe_engine import calculate_multi_timeframe_snapshot
 from app.services.indicator_engine import calculate_indicator_snapshot
@@ -20,6 +21,7 @@ from app.api.backtesting import (
 from app.api.trade_history import router as trade_history_router
 from app.api.risk import router as risk_router
 from app.api.settings import router as settings_router
+from app.api.strategy import router as strategy_router
 from app.services.execution_engine import (
     create_instruction_from_approved_trade,
     get_pending_instructions,
@@ -47,6 +49,7 @@ app.include_router(backtesting_router)
 app.include_router(trade_history_router)
 app.include_router(risk_router)
 app.include_router(settings_router)
+app.include_router(strategy_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -546,8 +549,12 @@ async def analyze_live_market(symbol: str):
             "message": "Invalid bid or ask prices",
         }
 
-    # 5. Retrieve all required timeframe candles
-    required_timeframes = ["M1", "M5", "M15", "H1", "H4"]
+    # 5. Retrieve required timeframe candles for the configured SMC entry mode
+    effective_strategy_config = get_effective_strategy_config()
+    entry_timeframe = effective_strategy_config["entry_timeframe"]
+    required_timeframes = (
+        ["H4", "M15"] if entry_timeframe == "M15" else ["H4", "M15", "M5"]
+    )
 
     indicator_data = {}
     smc_data = {}
@@ -592,6 +599,7 @@ async def analyze_live_market(symbol: str):
         symbol=symbol,
         indicator_data=indicator_data,
         smc_data=smc_data,
+        entry_timeframe=entry_timeframe,
     )
 
     if not strategy_result["success"]:
@@ -661,6 +669,7 @@ async def analyze_live_market(symbol: str):
         market_data=market_data,
         trading_state=current_trading_state,
         strategy_result=strategy_result,
+        entry_timeframe=entry_timeframe,
     )
 
     response = {
@@ -669,6 +678,7 @@ async def analyze_live_market(symbol: str):
     "symbol": symbol,
     "account_mode": "DEMO",
     "risk_config": effective_risk_config,
+    "strategy_config": effective_strategy_config,
     "strategy": result.get("strategy"),
     "risk_assessment": result.get("risk_assessment"),
     "message": result["message"],

@@ -191,13 +191,21 @@ def analyze_trade_opportunity(
     market_data,
     trading_state,
     strategy_result=None,
+    entry_timeframe=None,
 ):
+    resolved_entry_tf = (
+        (strategy_result or {}).get("entry_timeframe")
+        or entry_timeframe
+        or "M5"
+    )
+
     # 1. Reuse strategy analysis when already calculated by the caller.
     if strategy_result is None:
         strategy_result = analyze_strategy(
             symbol=symbol,
             indicator_data=indicator_data,
             smc_data=smc_data,
+            entry_timeframe=resolved_entry_tf,
         )
 
     if not strategy_result["success"]:
@@ -236,14 +244,14 @@ def analyze_trade_opportunity(
             "message": preliminary_validation["message"],
         }
 
-    # 2. Generate swing-based stop loss using M5 market structure
+    # 2. Generate swing-based stop loss using the active entry timeframe structure
     market_data = dict(market_data)
 
     stop_loss_result = generate_swing_stop_loss(
-        smc_analysis=smc_data.get("M5", {}),
+        smc_analysis=smc_data.get(resolved_entry_tf, {}),
         direction=trade_signal,
         entry_price=market_data.get("entry_price"),
-        atr=indicator_data.get("M5", {}).get("atr"),
+        atr=indicator_data.get(resolved_entry_tf, {}).get("atr"),
         tick_size=market_data.get("tick_size"),
     )
 
