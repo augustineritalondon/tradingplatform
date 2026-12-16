@@ -2060,10 +2060,23 @@ string MapDealEntryString(const long entryType)
    return "UNKNOWN";
 }
 
+string HashServerName64(const string server)
+{
+   ulong hash = 14695981039346656037; // FNV-1a 64-bit offset basis
+   int len = StringLen(server);
+   for(int i = 0; i < len; i++)
+   {
+      hash ^= (ulong)StringGetCharacter(server, i);
+      hash *= 1099511628211; // FNV-1a 64-bit prime
+   }
+   return StringFormat("%016I64X", hash);
+}
+
 string HistoryWatermarkVarName()
 {
    long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   return "DTP_HIST_MSC_" + IntegerToString(login);
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   return "DTP_HM_" + IntegerToString(login) + "_" + HashServerName64(server);
 }
 
 long LoadLocalHistoryWatermarkMsc()
@@ -2079,17 +2092,25 @@ long LoadLocalHistoryWatermarkMsc()
 
 void SaveLocalHistoryWatermarkMsc(const long watermarkMsc)
 {
+   string varName = HistoryWatermarkVarName();
    if(watermarkMsc <= 0)
+   {
+      GlobalVariableSet(varName, 0.0);
       return;
-   GlobalVariableSet(HistoryWatermarkVarName(), (double)watermarkMsc);
+   }
+   GlobalVariableSet(varName, (double)watermarkMsc);
 }
 
-long FetchBackendHistoryWatermarkMsc()
+bool FetchBackendHistoryWatermarkMsc(long &outWatermarkMsc)
 {
+   outWatermarkMsc = 0;
    long login = AccountInfoInteger(ACCOUNT_LOGIN);
    string server = AccountInfoString(ACCOUNT_SERVER);
    if(login <= 0 || StringLen(server) == 0)
-      return 0;
+   {
+      Print("Cannot fetch backend watermark: missing account login or server.");
+      return false;
+   }
 
    string encodedServer = server;
    StringReplace(encodedServer, " ", "%20");
@@ -2115,15 +2136,35 @@ long FetchBackendHistoryWatermarkMsc()
       responseHeaders
    );
 
+   if(status == -1)
+   {
+      Print("Failed to fetch backend history watermark. WebRequest error: ", GetLastError());
+      return false;
+   }
+
    if(status != 200)
-      return 0;
+   {
+      Print("Failed to fetch backend history watermark. HTTP: ", status);
+      return false;
+   }
 
    string responseText = CharArrayToString(result);
    string mscStr = ExtractJsonNumber(responseText, "last_deal_time_msc");
    if(StringLen(mscStr) == 0)
-      return 0;
+   {
+      Print("Failed to parse last_deal_time_msc from backend watermark response.");
+      return false;
+   }
 
-   return StringToInteger(mscStr);
+   long parsed = StringToInteger(mscStr);
+   if(parsed < 0)
+   {
+      Print("Invalid negative last_deal_time_msc from backend watermark response: ", parsed);
+      return false;
+   }
+
+   outWatermarkMsc = parsed;
+   return true;
 }
 
 bool PostDealSyncBatch(
@@ -2184,11 +2225,15 @@ void SyncHistoricalDeals(const bool initializeFromBackend = false)
    long localWatermarkMsc = LoadLocalHistoryWatermarkMsc();
    if(initializeFromBackend)
    {
-      long backendWatermarkMsc = FetchBackendHistoryWatermarkMsc();
-      if(backendWatermarkMsc > localWatermarkMsc)
+      long backendWatermarkMsc = 0;
+      if(FetchBackendHistoryWatermarkMsc(backendWatermarkMsc))
       {
          localWatermarkMsc = backendWatermarkMsc;
          SaveLocalHistoryWatermarkMsc(localWatermarkMsc);
+      }
+      else
+      {
+         Print("Backend watermark unavailable during init; retaining local watermark: ", localWatermarkMsc);
       }
    }
 

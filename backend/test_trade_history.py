@@ -480,3 +480,83 @@ def test_filtering_and_pagination(isolated_history_db):
     assert len(p2["trades"]) == 1
     assert p1["trades"][0]["position_id"] == 9003
     assert p2["trades"][0]["position_id"] == 9001
+
+
+def test_watermark_isolation_across_servers_and_reset_resync(isolated_history_db, monkeypatch):
+    client = TestClient(app)
+
+    # Same login on two different servers must have independent watermarks
+    client.post(
+        "/history/deals/sync",
+        json={
+            "account_login": 555,
+            "account_server": "Deriv-Demo-A",
+            "deals": [
+                _make_deal(
+                    deal_ticket=601,
+                    position_id=9501,
+                    deal_time="2026-12-10T10:00:00+00:00",
+                    deal_time_msc=1796896800000,
+                )
+            ],
+        },
+    )
+
+    wm_a = client.get(
+        "/history/deals/watermark",
+        params={"account_login": 555, "account_server": "Deriv-Demo-A"},
+    ).json()
+    wm_b = client.get(
+        "/history/deals/watermark",
+        params={"account_login": 555, "account_server": "Deriv-Demo-B"},
+    ).json()
+
+    assert wm_a["last_deal_time_msc"] == 1796896800000
+    assert wm_b["last_deal_time_msc"] == 0
+
+    # Simulate backend DB reset -> watermark endpoint returns 200 with last_deal_time_msc: 0
+    with tempfile.TemporaryDirectory() as reset_dir:
+        new_db = Path(reset_dir) / "reset_history.db"
+        monkeypatch.setattr(trade_history_engine, "DB_PATH", new_db)
+        trade_history_engine.initialize_history_tables()
+
+        wm_reset = client.get(
+            "/history/deals/watermark",
+            params={"account_login": 555, "account_server": "Deriv-Demo-A"},
+        )
+        assert wm_reset.status_code == 200
+        assert wm_reset.json()["last_deal_time_msc"] == 0
+
+        # Full historical resync from 0 succeeds and remains idempotent
+        full_deals = [
+            _make_deal(
+                deal_ticket=601,
+                position_id=9501,
+                deal_type="BUY",
+                entry_type="IN",
+                deal_time="2026-12-10T10:00:00+00:00",
+                deal_time_msc=1796896800000,
+            ),
+            _make_deal(
+                deal_ticket=602,
+                position_id=9501,
+                deal_type="SELL",
+                entry_type="OUT",
+                price=3010.0,
+                deal_time="2026-12-10T10:05:00+00:00",
+                deal_time_msc=1796897100000,
+                profit=10.0,
+            ),
+        ]
+        resync1 = client.post(
+            "/history/deals/sync",
+            json={"account_login": 555, "account_server": "Deriv-Demo-A", "deals": full_deals},
+        ).json()
+        assert resync1["inserted_count"] == 2
+
+        resync2 = client.post(
+            "/history/deals/sync",
+            json={"account_login": 555, "account_server": "Deriv-Demo-A", "deals": full_deals},
+        ).json()
+        assert resync2["inserted_count"] == 0
+        assert resync2["duplicate_count"] == 2
