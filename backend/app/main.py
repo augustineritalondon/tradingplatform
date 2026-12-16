@@ -1,5 +1,5 @@
 from app.services.trade_engine import analyze_trade_opportunity
-from app.services.risk_manager import DEFAULT_RISK_CONFIG
+from app.services.risk_config_store import get_effective_risk_config
 from app.services.smc_engine import analyze_smc
 from app.services.multi_timeframe_engine import calculate_multi_timeframe_snapshot
 from app.services.indicator_engine import calculate_indicator_snapshot
@@ -17,6 +17,8 @@ from app.api.backtesting import (
     router as backtesting_router,
     shutdown_backtest_runner,
 )
+from app.api.trade_history import router as trade_history_router
+from app.api.risk import router as risk_router
 from app.services.execution_engine import (
     create_instruction_from_approved_trade,
     get_pending_instructions,
@@ -41,6 +43,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(backtesting_router)
+app.include_router(trade_history_router)
+app.include_router(risk_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -645,12 +649,13 @@ async def analyze_live_market(symbol: str):
     }
 
     # 10. Run complete strategy and risk assessment
+    effective_risk_config = get_effective_risk_config()
     result = analyze_trade_opportunity(
         symbol=symbol,
         indicator_data=indicator_data,
         smc_data=smc_data,
         account_data=account_data,
-        risk_config=DEFAULT_RISK_CONFIG,
+        risk_config=effective_risk_config,
         market_data=market_data,
         trading_state=current_trading_state,
         strategy_result=strategy_result,
@@ -661,6 +666,7 @@ async def analyze_live_market(symbol: str):
     "status": result["status"],
     "symbol": symbol,
     "account_mode": "DEMO",
+    "risk_config": effective_risk_config,
     "strategy": result.get("strategy"),
     "risk_assessment": result.get("risk_assessment"),
     "message": result["message"],

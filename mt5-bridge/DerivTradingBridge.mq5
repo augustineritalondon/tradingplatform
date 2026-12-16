@@ -12,6 +12,8 @@ input int CandleCount = 100;
 input ulong MagicNumber = 20261205;
 input int MaxDeviationPoints = 20;
 input bool EnableTradeExecution = false;
+input int HistorySyncIntervalSeconds = 30;
+input int HistorySyncOverlapSeconds = 300;
 
 ENUM_TIMEFRAMES timeframes[5] =
 {
@@ -33,6 +35,7 @@ string timeframeNames[5] =
 
 datetime lastCandleTimes[5];
 datetime lastObservedServerDayStart = 0;
+datetime lastHistorySyncTime = 0;
 
 // Format datetime as ISO timestamp
 string FormatTimestamp(datetime value)
@@ -2020,6 +2023,288 @@ void PollPendingInstructions()
 }
 
 
+// ==============================
+// HISTORICAL DEAL SYNCHRONIZATION
+// ==============================
+
+string EscapeJsonString(const string inputStr)
+{
+   string out = inputStr;
+   StringReplace(out, "\\", "\\\\");
+   StringReplace(out, "\"", "\\\"");
+   StringReplace(out, "\r", " ");
+   StringReplace(out, "\n", " ");
+   StringReplace(out, "\t", " ");
+   return out;
+}
+
+string MapDealTypeString(const long dealType)
+{
+   if(dealType == DEAL_TYPE_BUY)
+      return "BUY";
+   if(dealType == DEAL_TYPE_SELL)
+      return "SELL";
+   return "OTHER";
+}
+
+string MapDealEntryString(const long entryType)
+{
+   if(entryType == DEAL_ENTRY_IN)
+      return "IN";
+   if(entryType == DEAL_ENTRY_OUT)
+      return "OUT";
+   if(entryType == DEAL_ENTRY_INOUT)
+      return "INOUT";
+   if(entryType == DEAL_ENTRY_OUT_BY)
+      return "OUT_BY";
+   return "UNKNOWN";
+}
+
+string HistoryWatermarkVarName()
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   return "DTP_HIST_MSC_" + IntegerToString(login);
+}
+
+long LoadLocalHistoryWatermarkMsc()
+{
+   string varName = HistoryWatermarkVarName();
+   if(!GlobalVariableCheck(varName))
+      return 0;
+   double val = GlobalVariableGet(varName);
+   if(val <= 0)
+      return 0;
+   return (long)val;
+}
+
+void SaveLocalHistoryWatermarkMsc(const long watermarkMsc)
+{
+   if(watermarkMsc <= 0)
+      return;
+   GlobalVariableSet(HistoryWatermarkVarName(), (double)watermarkMsc);
+}
+
+long FetchBackendHistoryWatermarkMsc()
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   if(login <= 0 || StringLen(server) == 0)
+      return 0;
+
+   string encodedServer = server;
+   StringReplace(encodedServer, " ", "%20");
+   string url = StringFormat(
+      "%s/history/deals/watermark?account_login=%I64d&account_server=%s",
+      BackendURL,
+      login,
+      encodedServer
+   );
+
+   char data[];
+   char result[];
+   string responseHeaders;
+   ResetLastError();
+
+   int status = WebRequest(
+      "GET",
+      url,
+      "",
+      5000,
+      data,
+      result,
+      responseHeaders
+   );
+
+   if(status != 200)
+      return 0;
+
+   string responseText = CharArrayToString(result);
+   string mscStr = ExtractJsonNumber(responseText, "last_deal_time_msc");
+   if(StringLen(mscStr) == 0)
+      return 0;
+
+   return StringToInteger(mscStr);
+}
+
+bool PostDealSyncBatch(
+   const long accountLogin,
+   const string accountServer,
+   const string dealsJson
+)
+{
+   string payload = StringFormat(
+      "{\"account_login\":%I64d,\"account_server\":\"%s\",\"deals\":[%s]}",
+      accountLogin,
+      EscapeJsonString(accountServer),
+      dealsJson
+   );
+
+   char data[];
+   char result[];
+   string headers = "Content-Type: application/json\r\n";
+   string responseHeaders;
+
+   StringToCharArray(payload, data, 0, WHOLE_ARRAY, CP_UTF8);
+   ArrayResize(data, ArraySize(data) - 1);
+
+   ResetLastError();
+
+   int status = WebRequest(
+      "POST",
+      BackendURL + "/history/deals/sync",
+      headers,
+      5000,
+      data,
+      result,
+      responseHeaders
+   );
+
+   if(status == -1)
+   {
+      Print("Deal history sync failed: ", GetLastError());
+      return false;
+   }
+
+   if(status != 200)
+   {
+      Print("Deal history sync rejected. HTTP: ", status, " ", CharArrayToString(result));
+      return false;
+   }
+
+   return true;
+}
+
+void SyncHistoricalDeals(const bool initializeFromBackend = false)
+{
+   long accountLogin = AccountInfoInteger(ACCOUNT_LOGIN);
+   string accountServer = AccountInfoString(ACCOUNT_SERVER);
+   if(accountLogin <= 0 || StringLen(accountServer) == 0)
+      return;
+
+   long localWatermarkMsc = LoadLocalHistoryWatermarkMsc();
+   if(initializeFromBackend)
+   {
+      long backendWatermarkMsc = FetchBackendHistoryWatermarkMsc();
+      if(backendWatermarkMsc > localWatermarkMsc)
+      {
+         localWatermarkMsc = backendWatermarkMsc;
+         SaveLocalHistoryWatermarkMsc(localWatermarkMsc);
+      }
+   }
+
+   datetime fromTime = 0;
+   if(localWatermarkMsc > 0)
+   {
+      long overlapSec = MathMax(0, HistorySyncOverlapSeconds);
+      long startSec = (localWatermarkMsc / 1000) - overlapSec;
+      fromTime = (startSec > 0) ? (datetime)startSec : 0;
+   }
+
+   datetime toTime = TimeCurrent() + 60;
+   if(!HistorySelect(fromTime, toTime))
+   {
+      Print("HistorySelect failed during deal sync: ", GetLastError());
+      return;
+   }
+
+   int totalDeals = HistoryDealsTotal();
+   if(totalDeals <= 0)
+      return;
+
+   const int batchLimit = 50;
+   string batchJson = "";
+   int batchCount = 0;
+   long batchMaxMsc = localWatermarkMsc;
+   long fromMscBoundary = (long)fromTime * 1000;
+
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0)
+         continue;
+
+      long dealTimeMsc = HistoryDealGetInteger(ticket, DEAL_TIME_MSC);
+      if(dealTimeMsc <= 0)
+      {
+         long sec = HistoryDealGetInteger(ticket, DEAL_TIME);
+         dealTimeMsc = sec * 1000;
+      }
+
+      if(fromTime > 0 && dealTimeMsc < fromMscBoundary)
+         continue;
+
+      double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+      string symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+      if(volume <= 0 || StringLen(symbol) == 0)
+         continue;
+
+      long rawDealType = HistoryDealGetInteger(ticket, DEAL_TYPE);
+      long rawEntryType = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      ulong positionId = (ulong)HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+      ulong orderTicket = (ulong)HistoryDealGetInteger(ticket, DEAL_ORDER);
+      double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+      datetime dealTime = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+      double profit = HistoryDealGetDouble(ticket, DEAL_PROFIT);
+      double commission = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      double swap = HistoryDealGetDouble(ticket, DEAL_SWAP);
+      double fee = HistoryDealGetDouble(ticket, DEAL_FEE);
+      long magic = HistoryDealGetInteger(ticket, DEAL_MAGIC);
+      string comment = HistoryDealGetString(ticket, DEAL_COMMENT);
+
+      string dealJson = StringFormat(
+         "{\"deal_ticket\":%I64u,\"position_id\":%I64u,\"order_ticket\":%I64u,"
+         "\"symbol\":\"%s\",\"deal_type\":\"%s\",\"entry_type\":\"%s\","
+         "\"volume\":%.8f,\"price\":%.8f,\"deal_time\":\"%s\",\"deal_time_msc\":%I64d,"
+         "\"profit\":%.6f,\"commission\":%.6f,\"swap\":%.6f,\"fee\":%.6f,"
+         "\"magic\":%I64d,\"comment\":\"%s\",\"raw_deal_type\":%I64d,\"raw_entry_type\":%I64d}",
+         ticket,
+         positionId,
+         orderTicket,
+         EscapeJsonString(symbol),
+         MapDealTypeString(rawDealType),
+         MapDealEntryString(rawEntryType),
+         volume,
+         price,
+         FormatTimestamp(dealTime),
+         dealTimeMsc,
+         profit,
+         commission,
+         swap,
+         fee,
+         magic,
+         EscapeJsonString(comment),
+         rawDealType,
+         rawEntryType
+      );
+
+      if(batchCount > 0)
+         batchJson += ",";
+      batchJson += dealJson;
+      batchCount++;
+
+      if(dealTimeMsc > batchMaxMsc)
+         batchMaxMsc = dealTimeMsc;
+
+      if(batchCount >= batchLimit)
+      {
+         if(!PostDealSyncBatch(accountLogin, accountServer, batchJson))
+            return;
+         SaveLocalHistoryWatermarkMsc(batchMaxMsc);
+         batchJson = "";
+         batchCount = 0;
+      }
+   }
+
+   if(batchCount > 0)
+   {
+      if(!PostDealSyncBatch(accountLogin, accountServer, batchJson))
+         return;
+      SaveLocalHistoryWatermarkMsc(batchMaxMsc);
+   }
+}
+
+
+
 // Initialize bridge
 int OnInit()
 {
@@ -2089,6 +2374,10 @@ int OnInit()
       );
    }
 
+   // Initial historical deal synchronization
+   SyncHistoricalDeals(true);
+   lastHistorySyncTime = TimeCurrent();
+
    Print("Multi-timeframe market data collection started.");
 
    return INIT_SUCCEEDED;
@@ -2107,6 +2396,14 @@ void OnTimer()
 
    // Check for pending trade instructions
    PollPendingInstructions();
+
+   // Incremental historical deal synchronization on configured interval
+   datetime nowTime = TimeCurrent();
+   if(nowTime - lastHistorySyncTime >= MathMax(5, HistorySyncIntervalSeconds))
+   {
+      SyncHistoricalDeals(false);
+      lastHistorySyncTime = nowTime;
+   }
 
    // Refresh candle data for all five timeframes
    for(int i = 0; i < 5; i++)

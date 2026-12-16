@@ -1,507 +1,799 @@
-
 "use client";
 
-import { useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
 
-const initialInstruments = [
-  {
-    symbol: "Volatility 10 Index",
-    enabled: true,
-    risk: "1",
-    maxLot: "1",
-    maxPositions: "2",
-  },
-  {
-    symbol: "Volatility 25 Index",
-    enabled: true,
-    risk: "1",
-    maxLot: "1",
-    maxPositions: "2",
-  },
-  {
-    symbol: "Volatility 50 Index",
-    enabled: true,
-    risk: "0.75",
-    maxLot: "1",
-    maxPositions: "2",
-  },
-  {
-    symbol: "Volatility 75 Index",
-    enabled: true,
-    risk: "0.5",
-    maxLot: "1",
-    maxPositions: "1",
-  },
-  {
-    symbol: "Volatility 100 Index",
-    enabled: true,
-    risk: "0.5",
-    maxLot: "1",
-    maxPositions: "1",
-  },
-];
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const DEFAULT_SYMBOL = "Volatility 25 Index";
+const FRESHNESS_THRESHOLD_SECONDS = 15;
+
+interface RiskConfig {
+  risk_per_trade: number;
+  risk_reward_ratio: number;
+  max_daily_loss: number;
+  max_open_trades: number;
+  max_trades_per_day: number;
+}
+
+interface RiskConfigResponse {
+  success: boolean;
+  config: RiskConfig;
+  defaults: RiskConfig;
+  is_default: boolean;
+  updated_at: string | null;
+}
+
+interface AccountSnapshot {
+  symbol?: string;
+  balance?: number;
+  equity?: number;
+  day_start_equity?: number;
+  daily_pnl?: number;
+  trades_today?: number;
+  open_positions?: unknown[];
+  currency?: string;
+  account_mode?: number | string;
+  timestamp?: string | number;
+}
+
+function parseTimestampMs(raw: string | number | undefined | null): number | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  const numeric = Number(raw);
+  if (!Number.isNaN(numeric) && raw.trim() !== "") {
+    return numeric < 1e12 ? numeric * 1000 : numeric;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function formatNumber(val: unknown, decimals = 2): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  return val.toLocaleString(undefined, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function formatSignedCurrency(val: number | null, currency: string): string {
+  if (val === null || !Number.isFinite(val)) return "—";
+  const sign = val > 0 ? "+" : val < 0 ? "-" : "";
+  return `${sign}${formatNumber(Math.abs(val))} ${currency}`;
+}
+
+function formatTimestamp(raw: string | null | undefined): string {
+  if (!raw) return "Default (not yet customized)";
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return raw;
+  return new Date(ms).toLocaleString();
+}
 
 export default function RiskManagementPage() {
-  const [riskPerTrade, setRiskPerTrade] = useState("1");
-  const [dailyLossLimit, setDailyLossLimit] = useState("3");
-  const [maxOpenPositions, setMaxOpenPositions] = useState("5");
-  const [maxDailyTrades, setMaxDailyTrades] = useState("10");
-  const [consecutiveLossLimit, setConsecutiveLossLimit] = useState("3");
+  const [selectedSymbol, setSelectedSymbol] = useState<string>(DEFAULT_SYMBOL);
+  const [availableSymbols, setAvailableSymbols] = useState<string[]>([DEFAULT_SYMBOL]);
 
-  const [instruments, setInstruments] = useState(initialInstruments);
-  const [selectedSymbol, setSelectedSymbol] = useState(
-    "Volatility 25 Index"
+  // Saved backend risk config & form state (null until loaded from backend)
+  const [savedConfig, setSavedConfig] = useState<RiskConfig | null>(null);
+  const [backendDefaults, setBackendDefaults] = useState<RiskConfig | null>(null);
+  const [isDefaultConfig, setIsDefaultConfig] = useState<boolean>(true);
+  const [configUpdatedAt, setConfigUpdatedAt] = useState<string | null>(null);
+
+  const [riskPerTrade, setRiskPerTrade] = useState<string>("");
+  const [riskRewardRatio, setRiskRewardRatio] = useState<string>("");
+  const [maxDailyLoss, setMaxDailyLoss] = useState<string>("");
+  const [maxOpenTrades, setMaxOpenTrades] = useState<string>("");
+  const [maxTradesPerDay, setMaxTradesPerDay] = useState<string>("");
+
+  const [isLoadingConfig, setIsLoadingConfig] = useState<boolean>(true);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+
+  // Live account risk context
+  const [snapshot, setSnapshot] = useState<AccountSnapshot | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number | null>(null);
+
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const initTimer = setTimeout(() => setNowMs(Date.now()), 0);
+    const ticker = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      isMountedRef.current = false;
+      clearTimeout(initTimer);
+      clearInterval(ticker);
+    };
+  }, []);
+
+  const applyLoadedConfig = useCallback((payload: RiskConfigResponse) => {
+    setSavedConfig(payload.config);
+    setBackendDefaults(payload.defaults);
+    setIsDefaultConfig(payload.is_default);
+    setConfigUpdatedAt(payload.updated_at);
+    setRiskPerTrade(String(payload.config.risk_per_trade));
+    setRiskRewardRatio(String(payload.config.risk_reward_ratio));
+    setMaxDailyLoss(String(payload.config.max_daily_loss));
+    setMaxOpenTrades(String(payload.config.max_open_trades));
+    setMaxTradesPerDay(String(payload.config.max_trades_per_day));
+  }, []);
+
+  const fetchRiskConfig = useCallback(
+    async (signal?: AbortSignal) => {
+      setConfigError(null);
+      try {
+        const res = await fetch(`${API_BASE_URL}/risk/config`, { signal });
+        const json = await res.json();
+        if (!isMountedRef.current || signal?.aborted) return;
+        if (!res.ok || !json?.success) {
+          setConfigError(json?.detail || json?.message || "Failed to load saved risk configuration.");
+          return;
+        }
+        applyLoadedConfig(json as RiskConfigResponse);
+      } catch (err) {
+        if (signal?.aborted || !isMountedRef.current) return;
+        setConfigError(
+          err instanceof Error ? err.message : "Failed to connect to backend risk configuration API."
+        );
+      } finally {
+        if (isMountedRef.current && !signal?.aborted) {
+          setIsLoadingConfig(false);
+        }
+      }
+    },
+    [applyLoadedConfig]
   );
 
-  const [emergencyStop, setEmergencyStop] = useState(false);
+  const fetchAccountContext = useCallback(async (symbol: string, signal?: AbortSignal) => {
+    try {
+      const [ticksRes, snapRes] = await Promise.allSettled([
+        fetch(`${API_BASE_URL}/market/ticks`, { signal }),
+        fetch(`${API_BASE_URL}/account/snapshot/${encodeURIComponent(symbol)}`, { signal }),
+      ]);
+      if (!isMountedRef.current || signal?.aborted) return;
 
-  const selectedInstrument = instruments.find(
-    (item) => item.symbol === selectedSymbol
-  );
+      if (ticksRes.status === "fulfilled" && ticksRes.value.ok) {
+        try {
+          const ticksJson = await ticksRes.value.json();
+          const syms =
+            ticksJson?.data && typeof ticksJson.data === "object"
+              ? Object.keys(ticksJson.data)
+              : [];
+          setAvailableSymbols(Array.from(new Set([DEFAULT_SYMBOL, ...syms])));
+        } catch {
+          // keep current symbols
+        }
+      }
 
-  function updateInstrument(
-    field: "enabled" | "risk" | "maxLot" | "maxPositions",
-    value: string | boolean
-  ) {
-    setInstruments((current) =>
-      current.map((item) =>
-        item.symbol === selectedSymbol
-          ? { ...item, [field]: value }
-          : item
-      )
+      if (snapRes.status === "fulfilled" && snapRes.value.ok) {
+        const snapJson = await snapRes.value.json();
+        if (snapJson?.success && snapJson?.data) {
+          setSnapshot(snapJson.data);
+          setSnapshotError(null);
+        } else {
+          setSnapshot(null);
+          setSnapshotError(snapJson?.message || "Account snapshot unavailable.");
+        }
+      } else {
+        setSnapshot(null);
+        setSnapshotError("Failed to fetch MT5 account snapshot.");
+      }
+    } catch (err) {
+      if (signal?.aborted || !isMountedRef.current) return;
+      setSnapshot(null);
+      setSnapshotError(err instanceof Error ? err.message : "Network error fetching account snapshot.");
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      fetchRiskConfig(controller.signal);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchRiskConfig]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const runLoop = async () => {
+      await fetchAccountContext(selectedSymbol, controller.signal);
+      if (isMountedRef.current && !controller.signal.aborted) {
+        timeoutId = setTimeout(runLoop, 5000);
+      }
+    };
+    runLoop();
+
+    return () => {
+      controller.abort();
+      if (timeoutId) clearTimeout(timeoutId);
+    };
+  }, [selectedSymbol, fetchAccountContext]);
+
+  const validationErrors = useMemo(() => {
+    if (isLoadingConfig || savedConfig === null) return [];
+    const errors: string[] = [];
+    const rpt = Number(riskPerTrade);
+    const rr = Number(riskRewardRatio);
+    const mdl = Number(maxDailyLoss);
+    const mot = Number(maxOpenTrades);
+    const mtpd = Number(maxTradesPerDay);
+
+    if (!Number.isFinite(rpt) || rpt <= 0 || rpt > 1.0) {
+      errors.push("Risk per trade must be greater than 0% and at most 1.0%.");
+    }
+    if (!Number.isFinite(rr) || rr <= 0) {
+      errors.push("Risk/reward ratio must be greater than 0.");
+    }
+    if (!Number.isFinite(mdl) || mdl <= 0 || mdl > 3.0) {
+      errors.push("Maximum daily loss must be greater than 0% and at most 3.0%.");
+    }
+    if (!Number.isInteger(mot) || mot < 1) {
+      errors.push("Maximum open trades must be an integer of at least 1.");
+    }
+    if (!Number.isInteger(mtpd) || mtpd < 1) {
+      errors.push("Maximum trades per day must be an integer of at least 1.");
+    }
+    return errors;
+  }, [
+    isLoadingConfig,
+    savedConfig,
+    riskPerTrade,
+    riskRewardRatio,
+    maxDailyLoss,
+    maxOpenTrades,
+    maxTradesPerDay,
+  ]);
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!savedConfig) return false;
+    return (
+      Number(riskPerTrade) !== savedConfig.risk_per_trade ||
+      Number(riskRewardRatio) !== savedConfig.risk_reward_ratio ||
+      Number(maxDailyLoss) !== savedConfig.max_daily_loss ||
+      Number(maxOpenTrades) !== savedConfig.max_open_trades ||
+      Number(maxTradesPerDay) !== savedConfig.max_trades_per_day
     );
-  }
+  }, [
+    savedConfig,
+    riskPerTrade,
+    riskRewardRatio,
+    maxDailyLoss,
+    maxOpenTrades,
+    maxTradesPerDay,
+  ]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSaving || validationErrors.length > 0 || savedConfig === null) return;
+    setIsSaving(true);
+    setConfigError(null);
+    setSaveSuccess(null);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/risk/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          risk_per_trade: Number(riskPerTrade),
+          risk_reward_ratio: Number(riskRewardRatio),
+          max_daily_loss: Number(maxDailyLoss),
+          max_open_trades: Number(maxOpenTrades),
+          max_trades_per_day: Number(maxTradesPerDay),
+        }),
+      });
+      const json = await res.json();
+      if (!isMountedRef.current) return;
+      if (!res.ok || !json?.success) {
+        setConfigError(json?.detail || json?.message || "Failed to save risk configuration.");
+        return;
+      }
+      applyLoadedConfig(json as RiskConfigResponse);
+      setSaveSuccess("Risk settings saved to backend and active for subsequent risk assessments.");
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setConfigError(err instanceof Error ? err.message : "Network error saving risk configuration.");
+    } finally {
+      if (isMountedRef.current) setIsSaving(false);
+    }
+  };
+
+  const handleResetDefaults = async () => {
+    if (isSaving) return;
+    setIsSaving(true);
+    setConfigError(null);
+    setSaveSuccess(null);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/risk/config/reset`, {
+        method: "POST",
+      });
+      const json = await res.json();
+      if (!isMountedRef.current) return;
+      if (!res.ok || !json?.success) {
+        setConfigError(json?.detail || json?.message || "Failed to restore backend defaults.");
+        return;
+      }
+      applyLoadedConfig(json as RiskConfigResponse);
+      setSaveSuccess("Restored official backend DEFAULT_RISK_CONFIG.");
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setConfigError(err instanceof Error ? err.message : "Network error restoring defaults.");
+    } finally {
+      if (isMountedRef.current) setIsSaving(false);
+    }
+  };
+
+  // Account risk derivations
+  const currency = snapshot?.currency || "USD";
+  const accountMs = parseTimestampMs(snapshot?.timestamp);
+  const accountAgeSec =
+    accountMs !== null && nowMs !== null ? Math.max(0, (nowMs - accountMs) / 1000) : null;
+  const isAccountFresh = accountAgeSec !== null && accountAgeSec <= FRESHNESS_THRESHOLD_SECONDS;
+
+  const dayStartEquity =
+    typeof snapshot?.day_start_equity === "number" &&
+    Number.isFinite(snapshot.day_start_equity) &&
+    snapshot.day_start_equity > 0
+      ? snapshot.day_start_equity
+      : null;
+
+  const dailyPnl =
+    typeof snapshot?.daily_pnl === "number" && Number.isFinite(snapshot.daily_pnl)
+      ? snapshot.daily_pnl
+      : null;
+
+  const dailyLossPct =
+    dayStartEquity !== null && dailyPnl !== null
+      ? Math.max(0, (-dailyPnl / dayStartEquity) * 100)
+      : null;
+
+  const openPositionsCount = Array.isArray(snapshot?.open_positions)
+    ? snapshot.open_positions.length
+    : null;
+  const tradesToday =
+    typeof snapshot?.trades_today === "number" && Number.isFinite(snapshot.trades_today)
+      ? snapshot.trades_today
+      : null;
 
   return (
-    <div className="min-h-screen bg-[#080d18] text-white">
+    <div className="min-h-screen bg-[#080d18] text-white flex">
       <Sidebar />
 
-      <main className="min-h-screen lg:ml-[250px]">
-        <header className="border-b border-white/[0.07] px-6 py-5 lg:px-8">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
+      <main className="flex-1 lg:ml-[250px] p-6 lg:p-8 max-w-[1600px] space-y-6">
+        <header className="border-b border-white/[0.07] pb-5 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-3 flex-wrap">
               <h1 className="text-2xl font-semibold">Risk Management</h1>
-              <p className="mt-1 text-sm text-gray-400">
-                Manage account-wide and instrument-specific trading risk.
-              </p>
+              <span
+                className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                  savedConfig
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    : "border-slate-700 bg-slate-800 text-slate-300"
+                }`}
+              >
+                {savedConfig
+                  ? isDefaultConfig
+                    ? "Backend Defaults Active"
+                    : "Custom Saved Config Active"
+                  : "Loading Backend Config..."}
+              </span>
             </div>
+            <p className="mt-1 text-sm text-gray-400">
+              Persistent backend risk limits used by position sizing and trade risk assessment.
+            </p>
+          </div>
 
-            <span className="rounded-full border border-amber-500/20 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-400">
-              Backend integration pending
-            </span>
+          <div className="flex items-center gap-2">
+            <label htmlFor="risk-symbol" className="text-xs text-gray-400">
+              Account Context Symbol
+            </label>
+            <select
+              id="risk-symbol"
+              value={selectedSymbol}
+              onChange={(e) => setSelectedSymbol(e.target.value)}
+              className="rounded-lg border border-white/10 bg-[#101827] px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
+            >
+              {availableSymbols.map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
           </div>
         </header>
 
-        <div className="space-y-6 p-6 lg:p-8">
-
-          {/* GLOBAL SETTINGS */}
-          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6">
-            <div className="mb-6">
-              <div className="flex items-center gap-2">
-                <h2 className="text-base font-semibold">Global Settings</h2>
-                <span className="rounded-full bg-blue-500/10 px-2 py-1 text-[10px] text-blue-400">
-                  Account-wide
-                </span>
-              </div>
-              <p className="mt-1 text-sm text-gray-400">
-                These limits apply across all enabled trading instruments.
+        {/* 1. Account Risk Overview */}
+        <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-white">1. Account Risk Overview</h2>
+              <p className="text-xs text-gray-400">
+                Live MT5 account risk context from{" "}
+                <code className="text-gray-300">GET /account/snapshot/{selectedSymbol}</code>
               </p>
             </div>
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                !snapshot
+                  ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                  : isAccountFresh
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {!snapshot
+                ? snapshotError || "Snapshot Unavailable"
+                : isAccountFresh
+                ? `Fresh (${Math.round(accountAgeSec ?? 0)}s ago)`
+                : `Stale (${accountAgeSec !== null ? `${Math.round(accountAgeSec)}s ago` : "unknown"})`}
+            </span>
+          </div>
 
-            <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
-              {[
-                {
-                  label: "Default risk per trade",
-                  description: "Used when an instrument has no custom risk override.",
-                  value: riskPerTrade,
-                  setter: setRiskPerTrade,
-                  suffix: "%",
-                  step: "0.1",
-                },
-                {
-                  label: "Daily loss limit",
-                  description: "Maximum account loss allowed in one trading day.",
-                  value: dailyLossLimit,
-                  setter: setDailyLossLimit,
-                  suffix: "%",
-                  step: "0.1",
-                },
-                {
-                  label: "Maximum open positions",
-                  description: "Maximum simultaneous positions across all instruments.",
-                  value: maxOpenPositions,
-                  setter: setMaxOpenPositions,
-                  suffix: " positions",
-                  step: "1",
-                },
-                {
-                  label: "Maximum daily trades",
-                  description: "Maximum number of new trades opened per day.",
-                  value: maxDailyTrades,
-                  setter: setMaxDailyTrades,
-                  suffix: " trades",
-                  step: "1",
-                },
-                {
-                  label: "Consecutive loss limit",
-                  description: "Pause new entries after this many consecutive losses.",
-                  value: consecutiveLossLimit,
-                  setter: setConsecutiveLossLimit,
-                  suffix: " losses",
-                  step: "1",
-                },
-              ].map((setting) => (
-                <div key={setting.label}>
-                  <label className="mb-2 block text-sm font-medium">
-                    {setting.label}
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      min="0"
-                      step={setting.step}
-                      value={setting.value}
-                      onChange={(e) => setting.setter(e.target.value)}
-                      className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 pr-16 text-sm outline-none focus:border-blue-500"
-                    />
-                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-500">
-                      {setting.suffix}
-                    </span>
-                  </div>
-                  <p className="mt-2 text-xs leading-5 text-gray-500">
-                    {setting.description}
-                  </p>
-                </div>
-              ))}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Balance</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {snapshot ? `${formatNumber(snapshot.balance)} ${currency}` : "—"}
+              </div>
             </div>
-
-            <div className="mt-6 border-t border-white/[0.07] pt-5">
-              <button
-                disabled
-                className="cursor-not-allowed rounded-lg bg-blue-600/40 px-5 py-3 text-sm font-medium text-white/60"
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Equity</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {snapshot ? `${formatNumber(snapshot.equity)} ${currency}` : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Day-Start Equity</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {dayStartEquity !== null ? `${formatNumber(dayStartEquity)} ${currency}` : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Daily P/L</div>
+              <div
+                className={`text-base font-mono font-semibold mt-1 ${
+                  dailyPnl === null
+                    ? "text-gray-400"
+                    : dailyPnl > 0
+                    ? "text-emerald-300"
+                    : dailyPnl < 0
+                    ? "text-rose-300"
+                    : "text-white"
+                }`}
               >
-                Save Global Settings
-              </button>
+                {formatSignedCurrency(dailyPnl, currency)}
+              </div>
             </div>
-          </section>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Daily Loss %</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {dailyLossPct !== null ? `${dailyLossPct.toFixed(2)}%` : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Open Positions</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {openPositionsCount !== null
+                  ? `${openPositionsCount} / ${savedConfig?.max_open_trades ?? "—"}`
+                  : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-3">
+              <div className="text-xs text-gray-400">Trades Today</div>
+              <div className="text-base font-mono font-semibold mt-1">
+                {tradesToday !== null
+                  ? `${tradesToday} / ${savedConfig?.max_trades_per_day ?? "—"}`
+                  : "—"}
+              </div>
+            </div>
+          </div>
+        </section>
 
-          {/* INSTRUMENT SETTINGS */}
-          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6">
-            <div className="mb-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-semibold">
-                      Instrument Settings
-                    </h2>
-                    <span className="rounded-full bg-purple-500/10 px-2 py-1 text-[10px] text-purple-400">
-                      Per instrument
-                    </span>
-                  </div>
-                  <p className="mt-1 text-sm text-gray-400">
-                    Configure individual risk limits for each synthetic index.
+        {/* 2. Global Risk Settings */}
+        <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-white">2. Global Risk Settings</h2>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Last saved: <span className="text-gray-200">{formatTimestamp(configUpdatedAt)}</span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetDefaults}
+              disabled={isLoadingConfig || isSaving}
+              className="rounded-lg border border-white/10 bg-[#080d18] px-3.5 py-1.5 text-xs font-medium text-gray-200 hover:bg-white/5 disabled:opacity-40 transition"
+            >
+              Restore Backend Defaults
+            </button>
+          </div>
+
+          {configError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+              {configError}
+            </div>
+          )}
+
+          {saveSuccess && (
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+              {saveSuccess}
+            </div>
+          )}
+
+          {isLoadingConfig || savedConfig === null ? (
+            <div className="rounded-lg border border-dashed border-white/10 bg-[#080d18] p-8 text-center text-sm text-gray-400">
+              Loading saved risk configuration from backend...
+            </div>
+          ) : (
+            <form onSubmit={handleSave} className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Risk per Trade (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max="1"
+                    step="0.05"
+                    value={riskPerTrade}
+                    onChange={(e) => {
+                      setRiskPerTrade(e.target.value);
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                  />
+                  <p className="text-[11px] text-gray-400">
+                    Percentage of account balance risked per trade (0 &lt; x &le; 1.0%). Backend
+                    default: {backendDefaults?.risk_per_trade ?? 1}%.
                   </p>
                 </div>
 
-                <span className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
-                  MT5 specifications pending
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Risk / Reward Ratio
+                  </label>
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.1"
+                    value={riskRewardRatio}
+                    onChange={(e) => {
+                      setRiskRewardRatio(e.target.value);
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                  />
+                  <p className="text-[11px] text-gray-400">
+                    Target reward multiple relative to stop-loss distance (&gt; 0). Backend default:{" "}
+                    {backendDefaults?.risk_reward_ratio ?? 2}.
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Maximum Daily Loss (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max="3"
+                    step="0.01"
+                    value={maxDailyLoss}
+                    onChange={(e) => {
+                      setMaxDailyLoss(e.target.value);
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                  />
+                  <p className="text-[11px] text-gray-400">
+                    Daily loss percentage of day-start equity at which new trades are blocked (0 &lt;
+                    x &le; 3.0%). Backend default: {backendDefaults?.max_daily_loss ?? 3}%.
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Maximum Open Trades
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={maxOpenTrades}
+                    onChange={(e) => {
+                      setMaxOpenTrades(e.target.value);
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                  />
+                  <p className="text-[11px] text-gray-400">
+                    Maximum concurrent open MT5 positions allowed (integer &ge; 1). Backend default:{" "}
+                    {backendDefaults?.max_open_trades ?? 2}.
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Maximum Trades per Day
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={maxTradesPerDay}
+                    onChange={(e) => {
+                      setMaxTradesPerDay(e.target.value);
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                  />
+                  <p className="text-[11px] text-gray-400">
+                    Maximum trades allowed per server trading day (integer &ge; 1). Backend default:{" "}
+                    {backendDefaults?.max_trades_per_day ?? 5}.
+                  </p>
+                </div>
+              </div>
+
+              {validationErrors.length > 0 && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300 space-y-1">
+                  {validationErrors.map((err) => (
+                    <div key={err}>• {err}</div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.07]">
+                <div className="text-xs text-gray-400">
+                  Broker min/max volume and volume step are sourced dynamically from MT5 symbol
+                  specifications during trade assessment.
+                </div>
+                <button
+                  type="submit"
+                  disabled={isSaving || validationErrors.length > 0 || !hasUnsavedChanges}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                >
+                  {isSaving ? "Saving..." : "Save Risk Settings"}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* 3. Protection Limits & Current Status */}
+        <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6 space-y-4">
+          <h2 className="text-base font-semibold text-white">
+            3. Protection Limits &amp; Current Status
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-gray-200">Daily Loss Protection</span>
+                <span
+                  className={`px-2 py-0.5 rounded font-semibold ${
+                    dailyLossPct === null || !savedConfig
+                      ? "bg-slate-800 text-slate-300"
+                      : dailyLossPct >= savedConfig.max_daily_loss
+                      ? "bg-rose-500/15 text-rose-300"
+                      : "bg-emerald-500/15 text-emerald-300"
+                  }`}
+                >
+                  {dailyLossPct === null || !savedConfig
+                    ? "UNAVAILABLE"
+                    : dailyLossPct >= savedConfig.max_daily_loss
+                    ? "LIMIT REACHED"
+                    : "OK"}
+                </span>
+              </div>
+              <div className="text-gray-400">
+                Current:{" "}
+                <span className="font-mono text-white">
+                  {dailyLossPct !== null ? `${dailyLossPct.toFixed(2)}%` : "—"}
+                </span>{" "}
+                / Limit:{" "}
+                <span className="font-mono text-white">
+                  {savedConfig ? `${savedConfig.max_daily_loss}%` : "—"}
                 </span>
               </div>
             </div>
 
-            <div className="grid gap-5 lg:grid-cols-[240px_1fr]">
-
-              {/* Instrument list */}
-              <div className="space-y-2">
-                <p className="mb-3 text-xs font-medium uppercase tracking-wider text-gray-500">
-                  Instruments
-                </p>
-
-                {instruments.map((instrument) => (
-                  <button
-                    key={instrument.symbol}
-                    onClick={() => setSelectedSymbol(instrument.symbol)}
-                    className={`w-full rounded-lg border p-3 text-left transition ${
-                      selectedSymbol === instrument.symbol
-                        ? "border-blue-500/40 bg-blue-500/10"
-                        : "border-white/[0.06] bg-[#080d18] hover:border-white/20"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium">
-                        {instrument.symbol}
-                      </span>
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          instrument.enabled ? "bg-green-400" : "bg-gray-600"
-                        }`}
-                      />
-                    </div>
-                    <p className="mt-1 text-xs text-gray-500">
-                      Risk: {instrument.risk}%
-                    </p>
-                  </button>
-                ))}
-              </div>
-
-              {/* Selected instrument configuration */}
-              {selectedInstrument && (
-                <div className="rounded-lg border border-white/[0.06] bg-[#080d18] p-4 lg:p-5">
-                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] pb-5">
-                    <div>
-                      <h3 className="font-semibold">
-                        {selectedInstrument.symbol}
-                      </h3>
-                      <p className="mt-1 text-xs text-gray-500">
-                        Instrument risk configuration
-                      </p>
-                    </div>
-
-                    <button
-                      onClick={() =>
-                        updateInstrument(
-                          "enabled",
-                          !selectedInstrument.enabled
-                        )
-                      }
-                      className={`rounded-lg px-3 py-2 text-xs font-medium ${
-                        selectedInstrument.enabled
-                          ? "bg-green-500/10 text-green-400"
-                          : "bg-gray-500/10 text-gray-400"
-                      }`}
-                    >
-                      {selectedInstrument.enabled
-                        ? "Trading enabled"
-                        : "Trading disabled"}
-                    </button>
-                  </div>
-
-                  {/* MT5 specifications */}
-                  <div className="mt-5">
-                    <div className="mb-3 flex items-center justify-between">
-                      <h4 className="text-sm font-medium">
-                        MT5 Instrument Specifications
-                      </h4>
-                      <span className="text-[10px] text-amber-400">
-                        Awaiting MT5 data
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      {[
-                        { label: "Minimum lot", value: "—" },
-                        { label: "Maximum lot", value: "—" },
-                        { label: "Volume step", value: "—" },
-                      ].map((spec) => (
-                        <div
-                          key={spec.label}
-                          className="rounded-lg border border-white/[0.06] bg-[#101827] p-3"
-                        >
-                          <p className="text-[10px] text-gray-500">
-                            {spec.label}
-                          </p>
-                          <p className="mt-2 text-lg font-semibold">
-                            {spec.value}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="mt-3 text-xs leading-5 text-gray-500">
-                      Actual volume limits and contract specifications will
-                      be retrieved directly from your connected MT5 terminal.
-                    </p>
-                  </div>
-
-                  {/* Custom risk */}
-                  <div className="mt-6 space-y-5">
-                    <div>
-                      <label className="mb-2 block text-sm font-medium">
-                        Risk per trade
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="number"
-                          min="0.1"
-                          max="5"
-                          step="0.1"
-                          value={selectedInstrument.risk}
-                          onChange={(e) =>
-                            updateInstrument("risk", e.target.value)
-                          }
-                          className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-3 pr-10 text-sm outline-none focus:border-blue-500"
-                        />
-                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-500">
-                          %
-                        </span>
-                      </div>
-                      <p className="mt-2 text-xs text-gray-500">
-                        Overrides the global risk percentage for this instrument.
-                      </p>
-                    </div>
-
-                    <div>
-                      <label className="mb-2 block text-sm font-medium">
-                        Maximum lot size
-                      </label>
-                      <input
-                        type="number"
-                        min="0.01"
-                        step="0.01"
-                        value={selectedInstrument.maxLot}
-                        onChange={(e) =>
-                          updateInstrument("maxLot", e.target.value)
-                        }
-                        className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-3 text-sm outline-none focus:border-blue-500"
-                      />
-                      <p className="mt-2 text-xs text-gray-500">
-                        Your own maximum cap, subject to MT5 volume limits.
-                      </p>
-                    </div>
-
-                    <div>
-                      <label className="mb-2 block text-sm font-medium">
-                        Maximum open positions
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        step="1"
-                        value={selectedInstrument.maxPositions}
-                        onChange={(e) =>
-                          updateInstrument("maxPositions", e.target.value)
-                        }
-                        className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-3 text-sm outline-none focus:border-blue-500"
-                      />
-                      <p className="mt-2 text-xs text-gray-500">
-                        Maximum simultaneous positions for this instrument.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="mt-6 border-t border-white/[0.07] pt-5">
-                    <button
-                      disabled
-                      className="cursor-not-allowed rounded-lg bg-blue-600/40 px-5 py-3 text-sm font-medium text-white/60"
-                    >
-                      Save Instrument Settings
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* PROTECTION RULES */}
-          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6">
-            <h2 className="font-semibold">Protection Rules</h2>
-            <p className="mt-1 text-sm text-gray-400">
-              Safeguards the trading engine must enforce before executing orders.
-            </p>
-
-            <div className="mt-5 space-y-4">
-              {[
-                {
-                  title: "Daily loss protection",
-                  description:
-                    "Block new trades when the account reaches its daily loss limit.",
-                },
-                {
-                  title: "Instrument volume validation",
-                  description:
-                    "Validate minimum lot, maximum lot and volume step using MT5 specifications.",
-                },
-                {
-                  title: "Automatic position sizing",
-                  description:
-                    "Calculate volume from permitted monetary risk and stop-loss distance.",
-                },
-                {
-                  title: "Stop-loss validation",
-                  description:
-                    "Reject trades without a valid stop loss or acceptable risk.",
-                },
-                {
-                  title: "Duplicate trade prevention",
-                  description:
-                    "Prevent duplicate entries for the same strategy and instrument.",
-                },
-                {
-                  title: "Market and account connection checks",
-                  description:
-                    "Block new trades when market data is stale or account connection is unavailable.",
-                },
-                {
-                  title: "Live mode restart protection",
-                  description:
-                    "Never automatically reactivate live trading after a restart.",
-                },
-              ].map((rule) => (
-                <div
-                  key={rule.title}
-                  className="flex items-start gap-3 border-b border-white/[0.05] pb-4 last:border-0 last:pb-0"
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-gray-200">Open Positions Limit</span>
+                <span
+                  className={`px-2 py-0.5 rounded font-semibold ${
+                    openPositionsCount === null || !savedConfig
+                      ? "bg-slate-800 text-slate-300"
+                      : openPositionsCount >= savedConfig.max_open_trades
+                      ? "bg-rose-500/15 text-rose-300"
+                      : "bg-emerald-500/15 text-emerald-300"
+                  }`}
                 >
-                  <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded bg-blue-500/10 text-blue-400">
-                    ✓
-                  </span>
-                  <div>
-                    <p className="text-sm font-medium">{rule.title}</p>
-                    <p className="mt-1 text-xs leading-5 text-gray-500">
-                      {rule.description}
-                    </p>
-                  </div>
-                  <span className="ml-auto shrink-0 rounded-full bg-amber-500/10 px-2 py-1 text-[10px] text-amber-400">
-                    Planned
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {/* EMERGENCY STOP */}
-          <section className="rounded-xl border border-red-500/20 bg-red-500/[0.04] p-5 lg:p-6">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="font-semibold text-red-400">
-                  Emergency Stop
-                </h2>
-                <p className="mt-1 text-sm text-gray-400">
-                  Immediately stop automated trading when connected to the execution engine.
-                </p>
+                  {openPositionsCount === null || !savedConfig
+                    ? "UNAVAILABLE"
+                    : openPositionsCount >= savedConfig.max_open_trades
+                    ? "LIMIT REACHED"
+                    : "OK"}
+                </span>
               </div>
-
-              <span
-                className={`rounded-full px-3 py-1.5 text-xs ${
-                  emergencyStop
-                    ? "bg-red-500/20 text-red-400"
-                    : "bg-gray-500/10 text-gray-400"
-                }`}
-              >
-                {emergencyStop ? "Stop requested (preview)" : "Not activated"}
-              </span>
+              <div className="text-gray-400">
+                Current:{" "}
+                <span className="font-mono text-white">{openPositionsCount ?? "—"}</span> / Limit:{" "}
+                <span className="font-mono text-white">
+                  {savedConfig ? savedConfig.max_open_trades : "—"}
+                </span>
+              </div>
             </div>
 
-            <button
-              onClick={() => setEmergencyStop(!emergencyStop)}
-              className="mt-5 rounded-lg border border-red-500/30 px-5 py-3 text-sm font-medium text-red-400 transition hover:bg-red-500/10"
-            >
-              {emergencyStop
-                ? "Clear preview state"
-                : "Test emergency stop UI"}
-            </button>
+            <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-gray-200">Daily Trade Count Limit</span>
+                <span
+                  className={`px-2 py-0.5 rounded font-semibold ${
+                    tradesToday === null || !savedConfig
+                      ? "bg-slate-800 text-slate-300"
+                      : tradesToday >= savedConfig.max_trades_per_day
+                      ? "bg-rose-500/15 text-rose-300"
+                      : "bg-emerald-500/15 text-emerald-300"
+                  }`}
+                >
+                  {tradesToday === null || !savedConfig
+                    ? "UNAVAILABLE"
+                    : tradesToday >= savedConfig.max_trades_per_day
+                    ? "LIMIT REACHED"
+                    : "OK"}
+                </span>
+              </div>
+              <div className="text-gray-400">
+                Current: <span className="font-mono text-white">{tradesToday ?? "—"}</span> / Limit:{" "}
+                <span className="font-mono text-white">
+                  {savedConfig ? savedConfig.max_trades_per_day : "—"}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
 
-            <p className="mt-3 text-xs text-gray-500">
-              This is only a visual preview. It does not currently stop MT5
-              or close existing positions.
-            </p>
-          </section>
-
-          <p className="text-xs leading-5 text-gray-600">
-            Risk settings are currently stored in page state only. Backend
-            persistence, MT5 instrument specifications and execution safeguards
-            must be implemented before these settings can control actual trades.
+        {/* 4. Planned Advanced Protections */}
+        <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 lg:p-6 space-y-3">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h2 className="text-base font-semibold text-white">
+              4. Planned Advanced Protections
+            </h2>
+            <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-[11px] text-slate-300">
+              Not Yet Implemented in Backend
+            </span>
+          </div>
+          <p className="text-xs text-gray-400">
+            The following controls are not currently enforced by the backend risk engine and are
+            excluded from active editing to avoid misleading configuration state:
           </p>
-        </div>
+          <ul className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-gray-400">
+            <li className="rounded-lg border border-white/[0.05] bg-[#080d18] p-3">
+              <strong className="text-gray-200 block mb-1">Consecutive Loss Limit</strong>
+              Planned cooldown/pause after consecutive losing trades. Not enforced yet.
+            </li>
+            <li className="rounded-lg border border-white/[0.05] bg-[#080d18] p-3">
+              <strong className="text-gray-200 block mb-1">Per-Instrument Risk Overrides</strong>
+              Planned symbol-specific risk % and max position overrides. Global limits apply to all
+              symbols.
+            </li>
+            <li className="rounded-lg border border-white/[0.05] bg-[#080d18] p-3">
+              <strong className="text-gray-200 block mb-1">Emergency Kill Switch</strong>
+              Planned backend-enforced execution halt. Broker execution remains disabled via MT5 EA{" "}
+              <code className="text-gray-300">EnableTradeExecution=false</code>.
+            </li>
+          </ul>
+        </section>
       </main>
     </div>
   );
