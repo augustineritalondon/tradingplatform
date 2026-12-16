@@ -2233,7 +2233,8 @@ void SyncHistoricalDeals(const bool initializeFromBackend = false)
       }
       else
       {
-         Print("Backend watermark unavailable during init; retaining local watermark: ", localWatermarkMsc);
+         Print("WARNING: Backend watermark unavailable during init; skipping deal sync and retaining local watermark: ", localWatermarkMsc);
+         return;
       }
    }
 

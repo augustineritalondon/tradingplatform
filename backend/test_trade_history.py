@@ -560,3 +560,21 @@ def test_watermark_isolation_across_servers_and_reset_resync(isolated_history_db
         ).json()
         assert resync2["inserted_count"] == 0
         assert resync2["duplicate_count"] == 2
+
+
+def test_mql5_init_failure_returns_before_history_select_or_upload():
+    mq5_path = Path(__file__).resolve().parents[1] / "mt5-bridge" / "DerivTradingBridge.mq5"
+    source = mq5_path.read_text(encoding="utf-8")
+
+    sync_start = source.index("void SyncHistoricalDeals(const bool initializeFromBackend = false)")
+    sync_end = source.index("datetime toTime = TimeCurrent() + 60;", sync_start)
+    init_block = source[sync_start:sync_end]
+
+    assert "if(FetchBackendHistoryWatermarkMsc(backendWatermarkMsc))" in init_block
+    assert "else\n      {\n         Print(" in init_block
+    assert "return;\n      }" in init_block
+    # Confirm early return appears before HistorySelect()
+    else_pos = init_block.index("else")
+    return_pos = init_block.index("return;", else_pos)
+    history_select_pos = source.index("HistorySelect(fromTime, toTime)", sync_start)
+    assert sync_start + return_pos < history_select_pos
