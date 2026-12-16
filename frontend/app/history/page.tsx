@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
+import { usePlatformPreferences } from "../components/PlatformPreferencesProvider";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 const PAGE_SIZE = 25;
@@ -112,13 +113,6 @@ function formatPrice(val: number | null | undefined): string {
   return val.toFixed(5).replace(/\.?0+$/, (m) => (m.startsWith(".") ? ".00" : ""));
 }
 
-function formatTimestamp(raw: string | null | undefined): string {
-  if (!raw) return "—";
-  const ms = Date.parse(raw);
-  if (Number.isNaN(ms)) return raw;
-  return new Date(ms).toLocaleString();
-}
-
 function formatDuration(seconds: number | null | undefined): string {
   if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "—";
   const totalSec = Math.max(0, Math.round(seconds));
@@ -134,6 +128,7 @@ function formatDuration(seconds: number | null | undefined): string {
 }
 
 export default function HistoryPage() {
+  const { formatDateTime } = usePlatformPreferences();
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
   const [symbolFilter, setSymbolFilter] = useState<string>("");
@@ -270,7 +265,7 @@ export default function HistoryPage() {
             </span>
             <span className="text-slate-400">
               Last Sync:{" "}
-              <span className="text-slate-200">{formatTimestamp(syncStatus?.last_sync_at)}</span>
+              <span className="text-slate-200">{formatDateTime(syncStatus?.last_sync_at)}</span>
             </span>
             <span className="text-slate-400">
               Raw Deals:{" "}
@@ -545,10 +540,10 @@ export default function HistoryPage() {
                           </span>
                         </td>
                         <td className="py-3 pr-3 text-slate-400 whitespace-nowrap">
-                          {formatTimestamp(trade.open_time)}
+                          {formatDateTime(trade.open_time)}
                         </td>
                         <td className="py-3 text-right text-slate-400 whitespace-nowrap">
-                          {formatTimestamp(trade.close_time)}
+                          {formatDateTime(trade.close_time)}
                         </td>
                       </tr>
                     ))}
@@ -652,13 +647,13 @@ export default function HistoryPage() {
               <div className="rounded-lg border border-slate-800 bg-[#0a101d] p-3">
                 <div className="text-slate-400">Opened</div>
                 <div className="text-xs text-slate-200 mt-0.5">
-                  {formatTimestamp(selectedTrade.open_time)}
+                  {formatDateTime(selectedTrade.open_time)}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#0a101d] p-3">
                 <div className="text-slate-400">Closed</div>
                 <div className="text-xs text-slate-200 mt-0.5">
-                  {formatTimestamp(selectedTrade.close_time)}
+                  {formatDateTime(selectedTrade.close_time)}
                 </div>
               </div>
             </div>

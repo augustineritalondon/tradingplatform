@@ -19,6 +19,7 @@ from app.api.backtesting import (
 )
 from app.api.trade_history import router as trade_history_router
 from app.api.risk import router as risk_router
+from app.api.settings import router as settings_router
 from app.services.execution_engine import (
     create_instruction_from_approved_trade,
     get_pending_instructions,
@@ -45,6 +46,7 @@ app = FastAPI(
 app.include_router(backtesting_router)
 app.include_router(trade_history_router)
 app.include_router(risk_router)
+app.include_router(settings_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

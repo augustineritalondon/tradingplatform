@@ -3,13 +3,13 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "./components/Sidebar";
+import { usePlatformPreferences } from "./components/PlatformPreferencesProvider";
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 const DEFAULT_SYMBOL = "Volatility 25 Index";
 const WATCHLIST_TIMEFRAME = "M15";
-const POLL_INTERVAL_MS = 5000;
 const STALE_THRESHOLD_SECONDS = 60;
 const TICK_STALE_THRESHOLD_SECONDS = 30;
 
@@ -118,11 +118,6 @@ function formatPrice(value: number | null | undefined): string {
   });
 }
 
-function formatTimestamp(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  return iso.replace("T", " ").slice(0, 19);
-}
-
 function getAccountModeLabel(mode: number | null | undefined): string {
   if (mode === 0) return "DEMO";
   if (mode === 1) return "CONTEST";
@@ -153,6 +148,7 @@ function getTickFreshness(
 }
 
 export default function Home() {
+  const { refreshIntervalMs, formatDateTime } = usePlatformPreferences();
   const [symbol, setSymbol] = useState(DEFAULT_SYMBOL);
   const [backendHealthy, setBackendHealthy] = useState<boolean | null>(null);
   const [backendError, setBackendError] = useState<string | null>(null);
@@ -331,11 +327,12 @@ export default function Home() {
       }
 
       if (isStaleRequest()) return;
-      setNowMs(Date.now());
-      setLastRefreshed(new Date().toLocaleTimeString());
+      const now = Date.now();
+      setNowMs(now);
+      setLastRefreshed(formatDateTime(now));
       setLoading(false);
     },
-    []
+    [formatDateTime]
   );
 
   useEffect(() => {
@@ -357,7 +354,7 @@ export default function Home() {
       }
       timerId = setTimeout(() => {
         void runLoop();
-      }, POLL_INTERVAL_MS);
+      }, refreshIntervalMs);
     };
 
     void runLoop();
@@ -371,7 +368,7 @@ export default function Home() {
         clearTimeout(timerId);
       }
     };
-  }, [symbol, fetchDashboardData]);
+  }, [symbol, refreshIntervalMs, fetchDashboardData]);
 
   const snapshotAgeSeconds = useMemo(() => {
     if (!snapshot?.timestamp) return null;
@@ -645,7 +642,7 @@ export default function Home() {
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500">
                       {tick
-                        ? `Tick: ${formatTimestamp(tick.timestamp)}`
+                        ? `Tick: ${formatDateTime(tick.timestamp)}`
                         : "No tick data available"}
                     </p>
                   </div>
@@ -895,7 +892,7 @@ export default function Home() {
                             </span>
                           </div>
                           <p className="mt-0.5 text-[11px] text-slate-500">
-                            {formatTimestamp(item.timestamp)}
+                            {formatDateTime(item.timestamp)}
                           </p>
                         </div>
                         <div className="text-right font-mono text-xs">
@@ -998,7 +995,7 @@ export default function Home() {
                             </span>
                           </td>
                           <td className="py-2.5 pr-4 text-slate-400">
-                            {formatTimestamp(item.created_at)}
+                            {formatDateTime(item.created_at)}
                           </td>
                           <td className="py-2.5 text-slate-300">{detail}</td>
                         </tr>

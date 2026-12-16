@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
+import { usePlatformPreferences } from "../components/PlatformPreferencesProvider";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 const DEFAULT_SYMBOL = "Volatility 25 Index";
@@ -64,14 +65,8 @@ function formatSignedCurrency(val: number | null, currency: string): string {
   return `${sign}${formatNumber(Math.abs(val))} ${currency}`;
 }
 
-function formatTimestamp(raw: string | null | undefined): string {
-  if (!raw) return "Default (not yet customized)";
-  const ms = Date.parse(raw);
-  if (Number.isNaN(ms)) return raw;
-  return new Date(ms).toLocaleString();
-}
-
 export default function RiskManagementPage() {
+  const { refreshIntervalMs, formatDateTime } = usePlatformPreferences();
   const [selectedSymbol, setSelectedSymbol] = useState<string>(DEFAULT_SYMBOL);
   const [availableSymbols, setAvailableSymbols] = useState<string[]>([DEFAULT_SYMBOL]);
 
@@ -207,7 +202,7 @@ export default function RiskManagementPage() {
     const runLoop = async () => {
       await fetchAccountContext(selectedSymbol, controller.signal);
       if (isMountedRef.current && !controller.signal.aborted) {
-        timeoutId = setTimeout(runLoop, 5000);
+        timeoutId = setTimeout(runLoop, refreshIntervalMs);
       }
     };
     runLoop();
@@ -216,7 +211,7 @@ export default function RiskManagementPage() {
       controller.abort();
       if (timeoutId) clearTimeout(timeoutId);
     };
-  }, [selectedSymbol, fetchAccountContext]);
+  }, [selectedSymbol, refreshIntervalMs, fetchAccountContext]);
 
   const validationErrors = useMemo(() => {
     if (isLoadingConfig || savedConfig === null) return [];
@@ -504,7 +499,10 @@ export default function RiskManagementPage() {
             <div>
               <h2 className="text-base font-semibold text-white">2. Global Risk Settings</h2>
               <p className="text-xs text-gray-400 mt-0.5">
-                Last saved: <span className="text-gray-200">{formatTimestamp(configUpdatedAt)}</span>
+                Last saved:{" "}
+                <span className="text-gray-200">
+                  {configUpdatedAt ? formatDateTime(configUpdatedAt) : "Default (not yet customized)"}
+                </span>
               </p>
             </div>
             <button

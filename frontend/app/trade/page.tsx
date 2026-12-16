@@ -2,11 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
+import { usePlatformPreferences } from "../components/PlatformPreferencesProvider";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 const DEFAULT_SYMBOL = "Volatility 25 Index";
 const FRESHNESS_THRESHOLD_SECONDS = 15;
-const POLL_INTERVAL_MS = 5000;
 
 interface OpenPosition {
   ticket?: number | string;
@@ -90,12 +90,6 @@ function formatAgeSeconds(ms: number | null, nowMs: number | null): string {
   return `${hours}h ${mins % 60}m ago`;
 }
 
-function formatTimestamp(raw: string | number | undefined | null): string {
-  const ms = parseTimestampMs(raw);
-  if (ms === null) return "—";
-  return new Date(ms).toLocaleString();
-}
-
 function formatNumber(val: unknown, decimals = 2): string {
   if (typeof val !== "number" || !Number.isFinite(val)) return "—";
   return val.toLocaleString(undefined, {
@@ -161,6 +155,7 @@ function formatDetailValue(val: unknown): string {
 }
 
 export default function TradePage() {
+  const { refreshIntervalMs, formatDateTime } = usePlatformPreferences();
   const [selectedSymbol, setSelectedSymbol] = useState<string>(DEFAULT_SYMBOL);
   const [availableSymbols, setAvailableSymbols] = useState<string[]>([DEFAULT_SYMBOL]);
   const [isMonitoring, setIsMonitoring] = useState<boolean>(true);
@@ -304,7 +299,7 @@ export default function TradePage() {
     const runLoop = async () => {
       await fetchMonitoringFeeds(selectedSymbol, controller.signal, gen);
       if (isMountedRef.current && !controller.signal.aborted && gen === requestGenRef.current) {
-        timeoutId = setTimeout(runLoop, POLL_INTERVAL_MS);
+        timeoutId = setTimeout(runLoop, refreshIntervalMs);
       }
     };
 
@@ -314,7 +309,7 @@ export default function TradePage() {
       controller.abort();
       if (timeoutId) clearTimeout(timeoutId);
     };
-  }, [selectedSymbol, isMonitoring, fetchMonitoringFeeds]);
+  }, [selectedSymbol, isMonitoring, refreshIntervalMs, fetchMonitoringFeeds]);
 
   const tickMs = parseTimestampMs(tick?.timestamp);
   const tickAgeSec = tickMs !== null && nowMs !== null ? Math.max(0, (nowMs - tickMs) / 1000) : null;
@@ -765,7 +760,7 @@ export default function TradePage() {
                         </td>
                         <td className="py-3 text-right text-slate-400 whitespace-nowrap">
                           {openedMs !== null
-                            ? `${formatTimestamp(openedRaw)} (${formatAgeSeconds(openedMs, nowMs)})`
+                            ? `${formatDateTime(openedRaw)} (${formatAgeSeconds(openedMs, nowMs)})`
                             : "—"}
                         </td>
                       </tr>
@@ -840,7 +835,7 @@ export default function TradePage() {
                           )}
                         </td>
                         <td className="py-2.5 text-right text-slate-400 whitespace-nowrap">
-                          {formatTimestamp(item.updated_at || item.created_at || item.timestamp)}
+                          {formatDateTime(item.updated_at || item.created_at || item.timestamp)}
                         </td>
                       </tr>
                     );
