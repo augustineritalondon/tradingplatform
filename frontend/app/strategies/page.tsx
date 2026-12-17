@@ -46,6 +46,26 @@ const strategies = [
     ],
   },
   {
+    id: "ema_flow",
+    name: "EMA Flow",
+    category: "H4 Directional Flow",
+    status: "Available",
+    description:
+      "Uses H4 EMA20 and EMA50 alignment, slope and ATR-normalized separation to classify market direction. M5 or M15 is selected as the entry timeframe, where EMA9, EMA20 and EMA50 provide indicator context.",
+    timeframes: ["H4", "M5", "M15"],
+    indicators: ["H4 EMA 20", "H4 EMA 50", "H4 ATR 14", "Entry EMA 9", "Entry EMA 20", "Entry EMA 50"],
+    entryConditions: [
+      "H4 determines whether the market is in BULLISH_FLOW, BEARISH_FLOW or NO_FLOW.",
+      "Bullish flow permits BUY direction only; bearish flow permits SELL direction only.",
+      "NO_FLOW means no new entries are permitted.",
+      "The selected M5 or M15 timeframe provides EMA9, EMA20 and EMA50 context. Exact entry rules have not yet been defined.",
+    ],
+    exitConditions: [
+      "Entry and exit rules have not yet been defined.",
+      "An H4 flow change does not automatically close an existing position.",
+    ],
+  },
+  {
     id: "trend",
     name: "Trend Following",
     category: "Trend Analysis",
@@ -117,6 +137,19 @@ export default function StrategiesPage() {
 
   const isMountedRef = useRef<boolean>(true);
 
+  const [emaEntryTimeframe, setEmaEntryTimeframe] = useState<"M5" | "M15">("M5");
+  const [savedEmaEntryTimeframe, setSavedEmaEntryTimeframe] = useState<"M5" | "M15" | null>(null);
+  const [emaConfigLoading, setEmaConfigLoading] = useState(true);
+  const [emaConfigSaving, setEmaConfigSaving] = useState(false);
+  const [emaConfigError, setEmaConfigError] = useState<string | null>(null);
+  const [emaConfigSuccess, setEmaConfigSuccess] = useState<string | null>(null);
+  const [emaFlowData, setEmaFlowData] = useState<any>(null);
+  const [emaEntryData, setEmaEntryData] = useState<any>(null);
+  const [emaAnalysisLoading, setEmaAnalysisLoading] = useState(false);
+  const [emaAnalysisError, setEmaAnalysisError] = useState<string | null>(null);
+
+  const emaSymbol = "Volatility 25 Index";
+
   useEffect(() => {
     isMountedRef.current = true;
     const controller = new AbortController();
@@ -153,6 +186,128 @@ export default function StrategiesPage() {
       controller.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (selectedId !== "ema_flow") return;
+
+    let cancelled = false;
+
+    async function loadEmaFlow() {
+      setEmaConfigLoading(true);
+      setEmaAnalysisLoading(true);
+      setEmaConfigError(null);
+      setEmaAnalysisError(null);
+
+      try {
+        const configResponse = await fetch(`${API_BASE_URL}/ema-flow-settings`);
+        const configJson = await configResponse.json();
+
+        if (!configResponse.ok || !configJson?.success || !configJson?.config?.entry_timeframe) {
+          throw new Error(configJson?.detail || "Failed to load EMA Flow settings.");
+        }
+
+        const timeframe = configJson.config.entry_timeframe === "M15" ? "M15" : "M5";
+        if (cancelled) return;
+
+        setEmaEntryTimeframe(timeframe);
+        setSavedEmaEntryTimeframe(timeframe);
+        setEmaConfigError(null);
+
+        const [flowResponse, entryResponse] = await Promise.all([
+          fetch(`${API_BASE_URL}/ema-flow/${encodeURIComponent(emaSymbol)}`),
+          fetch(`${API_BASE_URL}/ema-flow/${encodeURIComponent(emaSymbol)}/entry-context`),
+        ]);
+
+        const [flowJson, entryJson] = await Promise.all([
+          flowResponse.json(),
+          entryResponse.json(),
+        ]);
+
+        if (cancelled) return;
+
+        if (flowResponse.ok && flowJson?.success) {
+          setEmaFlowData(flowJson);
+        } else {
+          setEmaFlowData(null);
+          setEmaAnalysisError(flowJson?.message || "H4 flow data is not available.");
+        }
+
+        if (entryResponse.ok && entryJson?.success) {
+          setEmaEntryData(entryJson);
+        } else {
+          setEmaEntryData(null);
+          setEmaAnalysisError((previous) =>
+            previous || entryJson?.message || entryJson?.status || "Entry timeframe data is not available."
+          );
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setEmaConfigError(
+            error instanceof Error ? error.message : "Could not load EMA Flow settings."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setEmaConfigLoading(false);
+          setEmaAnalysisLoading(false);
+        }
+      }
+    }
+
+    loadEmaFlow();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, emaSymbol]);
+
+  async function handleSaveEmaEntryTimeframe() {
+    if (
+      emaConfigSaving ||
+      emaConfigLoading ||
+      emaEntryTimeframe === savedEmaEntryTimeframe
+    ) return;
+
+    setEmaConfigSaving(true);
+    setEmaConfigError(null);
+    setEmaConfigSuccess(null);
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/ema-flow-settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entry_timeframe: emaEntryTimeframe }),
+      });
+      const json = await response.json();
+
+      if (!response.ok || !json?.success || !json?.config?.entry_timeframe) {
+        throw new Error(json?.detail || "Failed to save EMA Flow entry timeframe.");
+      }
+
+      const saved = json.config.entry_timeframe === "M15" ? "M15" : "M5";
+      setSavedEmaEntryTimeframe(saved);
+      setEmaEntryTimeframe(saved);
+      setEmaConfigSuccess(`Saved EMA Flow entry timeframe: ${saved}.`);
+
+      const entryResponse = await fetch(
+        `${API_BASE_URL}/ema-flow/${encodeURIComponent(emaSymbol)}/entry-context`
+      );
+      const entryJson = await entryResponse.json();
+
+      if (entryResponse.ok && entryJson?.success) {
+        setEmaEntryData(entryJson);
+      } else {
+        setEmaEntryData(null);
+        setEmaAnalysisError(entryJson?.message || entryJson?.status || "Entry context is not available.");
+      }
+    } catch (error) {
+      setEmaConfigError(
+        error instanceof Error ? error.message : "Network error while saving EMA Flow settings."
+      );
+    } finally {
+      setEmaConfigSaving(false);
+    }
+  }
 
   async function handleSaveEntryTimeframe() {
     if (isSavingConfig || isLoadingConfig || entryTimeframe === savedEntryTimeframe) return;
@@ -498,6 +653,164 @@ export default function StrategiesPage() {
                       >
                         {isSavingConfig ? "Saving..." : "Save Entry Mode"}
                       </button>
+                    </div>
+                  </div>
+                )}
+
+                {selectedStrategy.id === "ema_flow" && (
+                  <div className="mt-8 border-t border-white/[0.07] pt-7">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold">Live market flow</h3>
+                        <p className="mt-1 text-xs text-gray-400">
+                          H4 direction for {emaSymbol}
+                        </p>
+                      </div>
+                      <span className="rounded-full border border-white/[0.08] bg-[#0b1220] px-3 py-1.5 text-xs text-gray-300">
+                        {emaAnalysisLoading
+                          ? "Loading market data..."
+                          : emaFlowData?.flow_state || "Data unavailable"}
+                      </span>
+                    </div>
+
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                      <div className="rounded-xl border border-white/[0.07] bg-[#0b1220] p-4">
+                        <p className="text-xs text-gray-500">H4 market direction</p>
+                        <p className={`mt-2 text-lg font-semibold ${
+                          emaFlowData?.flow_state === "BULLISH_FLOW"
+                            ? "text-emerald-400"
+                            : emaFlowData?.flow_state === "BEARISH_FLOW"
+                              ? "text-red-400"
+                              : "text-gray-300"
+                        }`}>
+                          {emaFlowData?.flow_state === "BULLISH_FLOW"
+                            ? "Bullish Flow"
+                            : emaFlowData?.flow_state === "BEARISH_FLOW"
+                              ? "Bearish Flow"
+                              : emaFlowData?.flow_state === "NO_FLOW"
+                                ? "No Flow"
+                                : "Unavailable"}
+                        </p>
+                        <p className="mt-1 text-xs text-gray-500">
+                          {emaFlowData?.allowed_direction === "BUY_ONLY"
+                            ? "Buy Only"
+                            : emaFlowData?.allowed_direction === "SELL_ONLY"
+                              ? "Sell Only"
+                              : emaFlowData?.allowed_direction === "NO_NEW_ENTRIES"
+                                ? "No New Entries"
+                                : "Waiting for data"}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-white/[0.07] bg-[#0b1220] p-4">
+                        <p className="text-xs text-gray-500">H4 EMA values</p>
+                        <div className="mt-2 space-y-1 text-sm text-gray-300">
+                          <p>EMA 20: {Number.isFinite(emaFlowData?.analysis?.ema20) ? emaFlowData.analysis.ema20.toFixed(3) : "—"}</p>
+                          <p>EMA 50: {Number.isFinite(emaFlowData?.analysis?.ema50) ? emaFlowData.analysis.ema50.toFixed(3) : "—"}</p>
+                          <p>ATR 14: {Number.isFinite(emaFlowData?.analysis?.atr14) ? emaFlowData.analysis.atr14.toFixed(3) : "—"}</p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 rounded-xl border border-white/[0.07] bg-[#0b1220] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-semibold">Entry timeframe</h4>
+                          <p className="mt-1 text-xs text-gray-500">
+                            Select M5 or M15 for EMA indicator context.
+                          </p>
+                        </div>
+                        <span className="text-xs text-gray-400">
+                          {emaConfigLoading
+                            ? "Loading settings..."
+                            : savedEmaEntryTimeframe
+                              ? `Saved: ${savedEmaEntryTimeframe}`
+                              : "Unavailable"}
+                        </span>
+                      </div>
+
+                      <div className="mt-4 grid grid-cols-2 gap-3">
+                        {(["M5", "M15"] as const).map((timeframe) => (
+                          <button
+                            key={timeframe}
+                            type="button"
+                            disabled={emaConfigLoading || emaConfigSaving}
+                            onClick={() => {
+                              setEmaEntryTimeframe(timeframe);
+                              setEmaConfigSuccess(null);
+                            }}
+                            className={`rounded-lg border p-3 text-sm font-medium transition disabled:opacity-50 ${
+                              emaEntryTimeframe === timeframe
+                                ? "border-blue-500/50 bg-blue-500/[0.08] text-blue-300"
+                                : "border-white/[0.07] bg-[#101827] text-gray-400 hover:border-white/20"
+                            }`}
+                          >
+                            {timeframe} Entry
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs text-gray-500">
+                          This setting is independent of SMC.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={
+                            emaConfigLoading ||
+                            emaConfigSaving ||
+                            savedEmaEntryTimeframe === null ||
+                            emaEntryTimeframe === savedEmaEntryTimeframe
+                          }
+                          onClick={handleSaveEmaEntryTimeframe}
+                          className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/40 disabled:text-white/60"
+                        >
+                          {emaConfigSaving ? "Saving..." : "Save EMA Flow Settings"}
+                        </button>
+                      </div>
+
+                      {emaConfigError && (
+                        <p className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                          {emaConfigError}
+                        </p>
+                      )}
+                      {emaConfigSuccess && (
+                        <p className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+                          {emaConfigSuccess}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="mt-4 rounded-xl border border-white/[0.07] bg-[#0b1220] p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-sm font-semibold">
+                          {emaEntryTimeframe} indicator context
+                        </h4>
+                        <span className="text-xs text-gray-500">
+                          {emaEntryData?.status || "Waiting for data"}
+                        </span>
+                      </div>
+                      <div className="mt-3 grid grid-cols-3 gap-3">
+                        {(["ema9", "ema20", "ema50"] as const).map((key) => (
+                          <div key={key}>
+                            <p className="text-xs text-gray-500">{key.toUpperCase()}</p>
+                            <p className="mt-1 text-sm font-semibold text-gray-200">
+                              {Number.isFinite(emaEntryData?.indicators?.[key])
+                                ? emaEntryData.indicators[key].toFixed(3)
+                                : "—"}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="mt-3 text-xs text-gray-500">
+                        Last closed entry candle: {emaEntryData?.last_closed_candle_timestamp || "—"}
+                      </p>
+                      <p className="mt-1 text-xs text-gray-500">
+                        Last closed H4 candle: {emaFlowData?.analysis?.last_closed_candle_timestamp || "—"}
+                      </p>
+                      {emaAnalysisError && (
+                        <p className="mt-3 text-xs text-amber-300">{emaAnalysisError}</p>
+                      )}
                     </div>
                   </div>
                 )}
