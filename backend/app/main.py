@@ -570,7 +570,9 @@ async def analyze_live_market(symbol: str):
                 "message": f"Missing {timeframe} candle data",
             }
 
-        candles = candle_data["candles"]
+        # Exclude the currently forming MT5 candle from strategy analysis.
+        # Keep the original market_candles data unchanged for charts and feeds.
+        candles = candle_data["candles"][:-1]
 
         if len(candles) < 50:
             return {

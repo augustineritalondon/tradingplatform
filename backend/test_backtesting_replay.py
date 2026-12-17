@@ -38,14 +38,14 @@ def test_replay_coordinates_clock_smc_and_indicators():
     first = replay.advance(start + timedelta(minutes=1))
 
     assert len(first["newly_closed"]["M1"]) == 1
-    assert len(replay.smc.candles["M1"]) == 1
-    assert len(replay.indicators.candles["M1"]) == 1
+    assert "M1" not in replay.smc.candles
+    assert "M1" not in replay.indicators.candles
     assert len(replay.smc.candles["M5"]) == 0
 
     second = replay.advance(start + timedelta(minutes=5))
 
-    assert len(replay.smc.candles["M1"]) == 5
     assert len(replay.smc.candles["M5"]) == 1
+    assert len(replay.indicators.candles["M5"]) == 1
     assert second["decision_count"] == 2
 
 
@@ -57,7 +57,10 @@ def test_replay_exposes_strategy_ready_snapshots():
             candle(start + timedelta(minutes=i), 100 + i)
             for i in range(60)
         ],
-        "M5": [],
+        "M5": [
+            candle(start + timedelta(minutes=i * 5), 100 + i)
+            for i in range(12)
+        ],
         "M15": [],
         "H1": [],
         "H4": [],
@@ -67,9 +70,9 @@ def test_replay_exposes_strategy_ready_snapshots():
     result = replay.advance(start + timedelta(minutes=60))
 
     assert result["decision_count"] == 1
-    assert result["smc"]["M1"] is not None
-    assert result["indicators"]["M1"] is not None
-    assert set(result["indicators"]["M1"]) == {
+    assert result["smc"]["M5"] is not None
+    assert result["indicators"]["M5"] is not None
+    assert set(result["indicators"]["M5"]) == {
         "ema20", "ema50", "rsi", "atr"
     }
 

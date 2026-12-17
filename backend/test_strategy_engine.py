@@ -133,9 +133,9 @@ print(bearish_result)
 assert bearish_result["bias"] == "BEARISH"
 
 
-# Test neutral market bias
+# Test neutral market bias (H4 EMA20 == EMA50)
 neutral_data = {
-    "H4": {"ema20": 3100, "ema50": 3050},
+    "H4": {"ema20": 3050, "ema50": 3050},
     "H1": {"ema20": 3020, "ema50": 3060},
 }
 
@@ -146,6 +146,13 @@ print("-------------------")
 print(neutral_result)
 
 assert neutral_result["bias"] == "NEUTRAL"
+
+# H4 bullish with H1 bearish still produces BULLISH (H4 sole bias)
+h4_bull_h1_bear = determine_market_bias({
+    "H4": {"ema20": 3100, "ema50": 3050},
+    "H1": {"ema20": 3020, "ema50": 3060},
+})
+assert h4_bull_h1_bear["bias"] == "BULLISH"
 
 print("\nAll market bias tests passed!")
 

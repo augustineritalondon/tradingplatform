@@ -160,6 +160,12 @@ type BacktestResults = {
   rejected_trades: TradeRecord[];
   candles: ReplayCandle[];
   equity_curve: EquityCurvePoint[];
+  config?: {
+    strategy_id?: string;
+    entry_timeframe?: string | null;
+    decision_timeframe?: string;
+    [key: string]: unknown;
+  };
 };
 
 type TradeTab = "closed" | "open" | "pending" | "rejected";
@@ -239,11 +245,14 @@ export default function BacktestingPage() {
     setMetadata(data);
 
     if (data.strategies.length > 0) {
-      const nextId = data.strategies.some((s) => s.strategy_id === strategyId)
-        ? strategyId
-        : data.strategies[0].strategy_id;
-      setStrategyId(nextId);
-      const matched = data.strategies.find((s) => s.strategy_id === nextId);
+      let resolvedId = data.strategies[0].strategy_id;
+      setStrategyId((prev) => {
+        resolvedId = data.strategies.some((s) => s.strategy_id === prev)
+          ? prev
+          : data.strategies[0].strategy_id;
+        return resolvedId;
+      });
+      const matched = data.strategies.find((s) => s.strategy_id === resolvedId) ?? data.strategies[0];
       if (matched?.default_entry_timeframe) {
         setEntryTimeframe(matched.default_entry_timeframe);
       }

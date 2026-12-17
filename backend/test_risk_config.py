@@ -207,7 +207,7 @@ def _setup_mock_market_and_account(
     monkeypatch.setattr(
         app_main,
         "analyze_strategy",
-        lambda symbol, indicator_data, smc_data: {
+        lambda symbol, indicator_data, smc_data, entry_timeframe="M5": {
             "success": True,
             "symbol": symbol,
             "market_bias": {"bias": "BULLISH"},

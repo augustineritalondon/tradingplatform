@@ -36,8 +36,8 @@ def warmed_market_data(ready_time):
 def test_strategy_waits_until_all_timeframes_are_available(monkeypatch):
     calls = []
 
-    def fake_strategy(symbol, indicators, smc):
-        calls.append((symbol, indicators, smc))
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
+        calls.append((symbol, indicators, smc, entry_timeframe))
         return {"signal": "NO_TRADE"}
 
     monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
@@ -50,7 +50,7 @@ def test_strategy_waits_until_all_timeframes_are_available(monkeypatch):
     assert result["strategy"] is None
     assert calls == []
 
-    # At ready_time: all 5 timeframes have 50 closed candles -> ready.
+    # At ready_time: all required SMC timeframes (M5, M15, H4) have 50 closed candles -> ready.
     result = replay.advance(ready_time)
     assert result["strategy"] == {"signal": "NO_TRADE"}
     assert len(calls) == 1
@@ -59,10 +59,11 @@ def test_strategy_waits_until_all_timeframes_are_available(monkeypatch):
 def test_strategy_receives_correct_symbol_and_timeframe_data(monkeypatch):
     captured = {}
 
-    def fake_strategy(symbol, indicators, smc):
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
         captured["symbol"] = symbol
         captured["indicators"] = indicators
         captured["smc"] = smc
+        captured["entry_timeframe"] = entry_timeframe
         return {"signal": "NO_TRADE"}
 
     monkeypatch.setattr(smc_strategy_module, "analyze_strategy", fake_strategy)
@@ -76,16 +77,17 @@ def test_strategy_receives_correct_symbol_and_timeframe_data(monkeypatch):
     replay.advance(ready_time)
 
     assert captured["symbol"] == "Volatility 25 Index"
-    assert set(captured["indicators"]) == {"M1", "M5", "M15", "H1", "H4"}
-    assert set(captured["smc"]) == {"M1", "M5", "M15", "H1", "H4"}
-    assert captured["indicators"]["M1"] is not None
-    assert captured["smc"]["M1"] is not None
+    assert captured["entry_timeframe"] == "M5"
+    assert set(captured["indicators"]) == {"M5", "M15", "H4"}
+    assert set(captured["smc"]) == {"M5", "M15", "H4"}
+    assert captured["indicators"]["M5"] is not None
+    assert captured["smc"]["M5"] is not None
 
 
 def test_strategy_not_evaluated_twice_for_duplicate_decision_time(monkeypatch):
     calls = []
 
-    def fake_strategy(symbol, indicators, smc):
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
@@ -118,10 +120,10 @@ def test_strategy_does_not_evaluate_with_unwarmed_indicators():
     assert result["strategy"] is None
 
 
-def test_new_h1_without_new_m1_does_not_evaluate_strategy(monkeypatch):
+def test_new_m1_without_new_m5_does_not_evaluate_strategy(monkeypatch):
     calls = []
 
-    def fake_strategy(symbol, indicators, smc):
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
@@ -129,24 +131,22 @@ def test_new_h1_without_new_m1_does_not_evaluate_strategy(monkeypatch):
 
     ready_time = datetime(2026, 12, 10, 0, 0)
     data = warmed_market_data(ready_time)
-    # Add an extra H1 candle closing at ready_time + 1h, with no M1 candle after ready_time.
-    data["H1"].append(candle(ready_time, 120))
+    # Add an extra M1 candle closing at ready_time + 1m, with no new M5 candle.
+    data["M1"].append(candle(ready_time, 120))
     replay = BacktestingReplay(data)
 
     replay.advance(ready_time)
     assert len(calls) == 1
 
-    result = replay.advance(ready_time + timedelta(hours=1))
+    result = replay.advance(ready_time + timedelta(minutes=1))
     assert result["strategy"] is None
     assert len(calls) == 1
-    assert len(replay.smc.candles["H1"]) == 51
-    assert len(replay.indicators.candles["H1"]) == 51
 
 
-def test_new_m5_without_new_m1_does_not_evaluate_strategy(monkeypatch):
+def test_new_m15_without_new_m5_does_not_evaluate_strategy(monkeypatch):
     calls = []
 
-    def fake_strategy(symbol, indicators, smc):
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
         calls.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
@@ -154,23 +154,23 @@ def test_new_m5_without_new_m1_does_not_evaluate_strategy(monkeypatch):
 
     ready_time = datetime(2026, 12, 10, 0, 0)
     data = warmed_market_data(ready_time)
-    data["M5"].append(candle(ready_time, 120))
+    data["M15"].append(candle(ready_time, 120))
     replay = BacktestingReplay(data)
 
     replay.advance(ready_time)
     assert len(calls) == 1
 
-    result = replay.advance(ready_time + timedelta(minutes=5))
+    result = replay.advance(ready_time + timedelta(minutes=15))
     assert result["strategy"] is None
     assert len(calls) == 1
-    assert len(replay.smc.candles["M5"]) == 51
-    assert len(replay.indicators.candles["M5"]) == 51
+    assert len(replay.smc.candles["M15"]) == 51
+    assert len(replay.indicators.candles["M15"]) == 51
 
 
-def test_new_m1_with_updated_htf_evaluates_strategy_once(monkeypatch):
+def test_new_m5_with_updated_htf_evaluates_strategy_once(monkeypatch):
     captured = []
 
-    def fake_strategy(symbol, indicators, smc):
+    def fake_strategy(symbol, indicators, smc, entry_timeframe="M5"):
         captured.append((symbol, indicators, smc))
         return {"signal": "NO_TRADE"}
 
@@ -178,14 +178,14 @@ def test_new_m1_with_updated_htf_evaluates_strategy_once(monkeypatch):
 
     ready_time = datetime(2026, 12, 10, 0, 0)
     data = warmed_market_data(ready_time)
-    data["M5"].append(candle(ready_time, 108))
-    data["M1"].append(candle(ready_time + timedelta(minutes=4), 110))
+    data["M15"].append(candle(ready_time, 108))
+    data["M5"].append(candle(ready_time, 110))
     replay = BacktestingReplay(data)
 
     replay.advance(ready_time)
     assert len(captured) == 1
 
-    result = replay.advance(ready_time + timedelta(minutes=5))
+    result = replay.advance(ready_time + timedelta(minutes=15))
     assert result["strategy"] == {"signal": "NO_TRADE"}
     assert len(captured) == 2
-    assert captured[1][2]["M5"]["candles_analyzed"] == 51
+    assert captured[1][2]["M15"]["candles_analyzed"] == 51

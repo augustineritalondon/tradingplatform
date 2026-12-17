@@ -539,7 +539,7 @@ def test_replay_executes_on_next_m1_keeps_end_signal_pending_and_is_deterministi
 def test_execution_does_not_alter_strategy_signals_and_strategy_only_callers_work(monkeypatch):
     calls = []
 
-    def fake_smc(symbol, ind, smc):
+    def fake_smc(symbol, ind, smc, entry_timeframe="M5"):
         calls.append(symbol)
         return {"success": True, "trade_signal": "NO_TRADE"}
 
