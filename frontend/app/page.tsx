@@ -166,10 +166,14 @@ export default function Home() {
 
   const [loading, setLoading] = useState(true);
   const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(0);
 
   const mountedRef = useRef(true);
   const requestGenRef = useRef(0);
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, []);
 
   const fetchDashboardData = useCallback(
     async (activeSymbol: string, gen: number, signal: AbortSignal) => {

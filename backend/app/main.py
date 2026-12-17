@@ -744,3 +744,7 @@ async def analyze_live_market(symbol: str):
 # EMA Flow routes
 from app.api.ema_flow import router as ema_flow_router
 app.include_router(ema_flow_router)
+
+# Independent EMA Flow historical analysis replay (no trade simulation)
+from app.api.backtesting_ema_flow import router as backtesting_ema_flow_router
+app.include_router(backtesting_ema_flow_router)
