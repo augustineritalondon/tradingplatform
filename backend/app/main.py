@@ -5,6 +5,7 @@ from app.services.smc_engine import analyze_smc
 from app.services.multi_timeframe_engine import calculate_multi_timeframe_snapshot
 from app.services.indicator_engine import calculate_indicator_snapshot
 from app.services.market_data import process_candles
+from app.services.ema_flow_engine import analyze_h4_flow
 from app.services.strategy_engine import analyze_strategy
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -308,6 +309,49 @@ async def get_multi_timeframe_indicators(symbol: str):
         "success": True,
         "symbol": symbol,
         "timeframes": analysis,
+    }
+
+
+
+@app.get("/ema-flow/{symbol}")
+async def get_ema_flow(symbol: str):
+    key = f"{symbol}:H4"
+    candle_data = market_candles.get(key)
+
+    if candle_data is None:
+        return {
+            "success": False,
+            "stage": "MARKET_DATA",
+            "message": "No H4 candle data available",
+            "symbol": symbol,
+            "timeframe": "H4",
+        }
+
+    all_candles = candle_data["candles"]
+
+    # MT5 sends the currently forming candle last.
+    # EMA Flow must use closed H4 candles only.
+    closed_candles = all_candles[:-1]
+
+    analysis = analyze_h4_flow(closed_candles)
+
+    flow_state = analysis["flow_state"]
+    allowed_direction = {
+        "BULLISH_FLOW": "BUY_ONLY",
+        "BEARISH_FLOW": "SELL_ONLY",
+        "NO_FLOW": "NO_NEW_ENTRIES",
+    }[flow_state]
+
+    return {
+        "success": True,
+        "symbol": symbol,
+        "timeframe": "H4",
+        "strategy": "EMA_FLOW",
+        "flow_state": flow_state,
+        "allowed_direction": allowed_direction,
+        "candles_received": len(all_candles),
+        "closed_candles_used": len(closed_candles),
+        "analysis": analysis,
     }
 
 @app.get("/smc/{symbol}/{timeframe}")
