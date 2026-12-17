@@ -736,7 +736,9 @@ export default function TradePage() {
                             {dir}
                           </span>
                         </td>
-                        <td className="py-3 pr-3 font-mono">{pos.volume ?? "—"}</td>
+                        <td className="py-3 pr-3 font-mono">
+                          {typeof pos.volume === "number" ? `${pos.volume.toFixed(2)} lot` : "—"}
+                        </td>
                         <td className="py-3 pr-3 font-mono">{formatPrice(entry)}</td>
                         <td className="py-3 pr-3 font-mono">{formatPrice(current)}</td>
                         <td className="py-3 pr-3 font-mono text-rose-300/90">
@@ -813,7 +815,9 @@ export default function TradePage() {
                       <tr key={String(item.instruction_id ?? item.id ?? idx)} className="text-slate-200">
                         <td className="py-2.5 pr-3 font-medium">{item.symbol || "—"}</td>
                         <td className="py-2.5 pr-3">{dir}</td>
-                        <td className="py-2.5 pr-3 font-mono">{item.volume ?? "—"}</td>
+                        <td className="py-2.5 pr-3 font-mono">
+                          {typeof item.volume === "number" ? `${item.volume.toFixed(2)} lot` : "—"}
+                        </td>
                         <td className="py-2.5 pr-3">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[11px] font-semibold ${

@@ -512,7 +512,7 @@ export default function HistoryPage() {
                             {trade.direction}
                           </span>
                         </td>
-                        <td className="py-3 pr-3 font-mono">{trade.volume}</td>
+                        <td className="py-3 pr-3 font-mono">{trade.volume.toFixed(2)} lot</td>
                         <td className="py-3 pr-3 font-mono">{formatPrice(trade.entry_price)}</td>
                         <td className="py-3 pr-3 font-mono">{formatPrice(trade.exit_price)}</td>
                         <td
@@ -623,8 +623,10 @@ export default function HistoryPage() {
             {/* Execution & Timing Summary */}
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-lg border border-slate-800 bg-[#0a101d] p-3">
-                <div className="text-slate-400">Volume</div>
-                <div className="text-sm font-mono text-white mt-0.5">{selectedTrade.volume}</div>
+                <div className="text-slate-400">Confirmed MT5 Volume</div>
+                <div className="text-sm font-mono text-white mt-0.5">
+                  {selectedTrade.volume.toFixed(2)} lot
+                </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#0a101d] p-3">
                 <div className="text-slate-400">Duration</div>
@@ -744,7 +746,7 @@ export default function HistoryPage() {
                         <td className="p-2 font-mono">#{deal.deal_ticket}</td>
                         <td className="p-2">{deal.entry_type}</td>
                         <td className="p-2">{deal.deal_type}</td>
-                        <td className="p-2 font-mono">{deal.volume}</td>
+                        <td className="p-2 font-mono">{deal.volume.toFixed(2)} lot</td>
                         <td className="p-2 font-mono">{formatPrice(deal.price)}</td>
                         <td className="p-2 text-right font-mono">{formatMoney(deal.profit)}</td>
                         <td className="p-2 text-right font-mono">

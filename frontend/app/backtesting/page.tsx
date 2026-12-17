@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
-import EquityChart, { type EquityCurvePoint } from "./EquityChart";
 import MarketReplayChart, {
   type ActiveTradeLevel,
   type ReplayCandle,
@@ -51,6 +50,8 @@ type MetadataResponse = {
     max_daily_loss: number;
     max_open_trades: number;
     max_trades_per_day: number;
+    sizing_mode?: "RISK_BASED" | "FIXED_LOT";
+    fixed_lot_size?: number | null;
   };
 };
 
@@ -94,7 +95,6 @@ type RunProgress = RunStatus & {
   open_trades_count: number;
   active_positions: ActiveTradeLevel[];
   candles: ReplayCandle[];
-  equity_curve: EquityCurvePoint[];
   recent_events: TradeActivityEvent[];
 };
 
@@ -115,6 +115,7 @@ type TradeRecord = {
   status: string;
   rejection_reason: string | null;
   volume?: number | null;
+  risk_amount?: number | null;
   commission?: number | null;
   realized_pnl?: number | null;
 };
@@ -159,7 +160,6 @@ type BacktestResults = {
   pending_signals: TradeRecord[];
   rejected_trades: TradeRecord[];
   candles: ReplayCandle[];
-  equity_curve: EquityCurvePoint[];
   config?: {
     strategy_id?: string;
     entry_timeframe?: string | null;
@@ -218,10 +218,20 @@ export default function BacktestingPage() {
   const [maxOpenTrades, setMaxOpenTrades] = useState("2");
   const [maxTradesPerDay, setMaxTradesPerDay] = useState("5");
   const [commissionPerLot, setCommissionPerLot] = useState("0");
+  const [sizingMode, setSizingMode] = useState<"RISK_BASED" | "FIXED_LOT">("RISK_BASED");
+  const [fixedLotSize, setFixedLotSize] = useState("0.5");
 
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null);
   const [progressData, setProgressData] = useState<RunProgress | null>(null);
   const [results, setResults] = useState<BacktestResults | null>(null);
+  const [candleWindow, setCandleWindow] = useState<{
+    candles: ReplayCandle[];
+    offset: number;
+    limit: number;
+    totalCandles: number;
+  } | null>(null);
+  const [candleWindowLoading, setCandleWindowLoading] = useState(false);
+  const [selectedTrade, setSelectedTrade] = useState<TradeRecord | null>(null);
   const [resultsLoading, setResultsLoading] = useState(false);
   const [resultsError, setResultsError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -275,6 +285,15 @@ export default function BacktestingPage() {
       setMaxOpenTrades(String(data.risk_defaults.max_open_trades));
       setMaxTradesPerDay(String(data.risk_defaults.max_trades_per_day));
       setCommissionPerLot(String(data.risk_defaults.commission_per_lot));
+      setSizingMode(
+        data.risk_defaults.sizing_mode === "FIXED_LOT" ? "FIXED_LOT" : "RISK_BASED"
+      );
+      if (
+        typeof data.risk_defaults.fixed_lot_size === "number" &&
+        Number.isFinite(data.risk_defaults.fixed_lot_size)
+      ) {
+        setFixedLotSize(String(data.risk_defaults.fixed_lot_size));
+      }
     }
   }, []);
 
@@ -496,6 +515,8 @@ export default function BacktestingPage() {
     setSubmitError(null);
     setProgressData(null);
     setResults(null);
+    setCandleWindow(null);
+    setSelectedTrade(null);
     setResultsError(null);
     setResultsLoading(false);
     setIsCancelling(false);
@@ -522,6 +543,9 @@ export default function BacktestingPage() {
           max_open_trades: Number(maxOpenTrades),
           max_trades_per_day: Number(maxTradesPerDay),
           commission_per_lot: Number(commissionPerLot),
+          sizing_mode: sizingMode,
+          fixed_lot_size:
+            sizingMode === "FIXED_LOT" ? Number(fixedLotSize) : null,
         }),
       });
 
@@ -599,15 +623,54 @@ export default function BacktestingPage() {
     }
   }, [results, activeTab]);
 
-  const displayedEquityCurve: EquityCurvePoint[] = useMemo(() => {
-    if (results) return results.equity_curve;
-    return progressData?.equity_curve ?? [];
-  }, [results, progressData]);
+  const loadCandleWindow = useCallback(
+    async (opts: { offset?: number; centerTimestamp?: string; limit?: number }) => {
+      const targetRunId = results?.run_id || runStatus?.run_id;
+      if (!targetRunId) return;
+      const limit = opts.limit ?? 500;
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (opts.centerTimestamp) {
+        params.set("center_timestamp", opts.centerTimestamp);
+      } else if (opts.offset !== undefined) {
+        params.set("offset", String(Math.max(0, opts.offset)));
+      }
+      setCandleWindowLoading(true);
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/backtesting/runs/${targetRunId}/candles?${params.toString()}`
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        if (!mountedRef.current) return;
+        setCandleWindow({
+          candles: json.candles ?? [],
+          offset: json.offset ?? 0,
+          limit: json.limit ?? limit,
+          totalCandles: json.total_candles ?? 0,
+        });
+      } finally {
+        if (mountedRef.current) setCandleWindowLoading(false);
+      }
+    },
+    [results?.run_id, runStatus?.run_id]
+  );
+
+  const handleSelectTrade = useCallback(
+    (trade: TradeRecord) => {
+      setSelectedTrade(trade);
+      const targetTs = trade.entry_timestamp || trade.signal_timestamp;
+      if (targetTs && (results?.run_id || runStatus?.run_id)) {
+        void loadCandleWindow({ centerTimestamp: targetTs, limit: 500 });
+      }
+    },
+    [loadCandleWindow, results?.run_id, runStatus?.run_id]
+  );
 
   const displayedCandles: ReplayCandle[] = useMemo(() => {
+    if (candleWindow) return candleWindow.candles;
     if (results) return results.candles ?? [];
     return progressData?.candles ?? [];
-  }, [results, progressData]);
+  }, [candleWindow, results, progressData]);
 
   const displayedMarkers: ReplayTradeMarker[] = useMemo(() => {
     if (results) {
@@ -905,6 +968,50 @@ export default function BacktestingPage() {
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   />
                 </div>
+
+                <div>
+                  <label className="mb-2 block text-sm text-gray-400">
+                    Position Sizing Mode
+                  </label>
+                  <select
+                    value={sizingMode}
+                    onChange={(e) =>
+                      setSizingMode(
+                        e.target.value === "FIXED_LOT" ? "FIXED_LOT" : "RISK_BASED"
+                      )
+                    }
+                    disabled={isRunActive}
+                    className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
+                  >
+                    <option value="RISK_BASED">Risk-Based Sizing (%)</option>
+                    <option value="FIXED_LOT">Fixed Lot Size</option>
+                  </select>
+                </div>
+
+                {sizingMode === "FIXED_LOT" && (
+                  <div>
+                    <label className="mb-2 block text-sm text-gray-400">
+                      Fixed Lot Size (lots)
+                    </label>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={fixedLotSize}
+                      onChange={(e) => setFixedLotSize(e.target.value)}
+                      disabled={isRunActive}
+                      required
+                      className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
+                    />
+                    {selectedInstrument && (
+                      <p className="mt-1.5 text-xs text-gray-500">
+                        Min {selectedInstrument.symbol_spec.min_volume} · Max{" "}
+                        {selectedInstrument.symbol_spec.max_volume} · Step{" "}
+                        {selectedInstrument.symbol_spec.volume_step}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 <div>
                   <label className="mb-2 block text-sm text-gray-400">
@@ -1306,8 +1413,8 @@ export default function BacktestingPage() {
           </section>
 
           {/* Market Replay Candlestick Chart */}
-          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-semibold">
                   Market Replay Candlestick Chart{" "}
@@ -1316,10 +1423,81 @@ export default function BacktestingPage() {
                   </span>
                 </h2>
                 <p className="mt-1 text-sm text-gray-400">
-                  Follow historical M1 price candles with simulated BUY/SELL
-                  entries, exits, and active stop-loss / take-profit levels.
+                  Follow historical M1 price candles across the full backtest period. Select any
+                  trade below to jump to its candle window and inspect entry/exit markers.
                 </p>
               </div>
+
+              {results && results.processed_candles > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-gray-400 mr-1">
+                    {candleWindow
+                      ? `Candles ${candleWindow.offset + 1}–${
+                          candleWindow.offset + candleWindow.candles.length
+                        } of ${candleWindow.totalCandles}`
+                      : `Latest ${displayedCandles.length} of ${results.processed_candles} candles`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={candleWindowLoading}
+                    onClick={() => void loadCandleWindow({ offset: 0, limit: 500 })}
+                    className="rounded border border-white/10 bg-[#080d18] px-2.5 py-1 text-gray-300 hover:bg-white/5 disabled:opacity-40"
+                  >
+                    ⏮ Start
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      candleWindowLoading ||
+                      (candleWindow ? candleWindow.offset <= 0 : false)
+                    }
+                    onClick={() => {
+                      const curOffset =
+                        candleWindow?.offset ??
+                        Math.max(0, results.processed_candles - 500);
+                      void loadCandleWindow({
+                        offset: Math.max(0, curOffset - 500),
+                        limit: 500,
+                      });
+                    }}
+                    className="rounded border border-white/10 bg-[#080d18] px-2.5 py-1 text-gray-300 hover:bg-white/5 disabled:opacity-40"
+                  >
+                    ◀ Prev 500
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      candleWindowLoading ||
+                      !candleWindow ||
+                      candleWindow.offset + candleWindow.candles.length >=
+                        candleWindow.totalCandles
+                    }
+                    onClick={() => {
+                      const curOffset = candleWindow?.offset ?? 0;
+                      void loadCandleWindow({
+                        offset: curOffset + 500,
+                        limit: 500,
+                      });
+                    }}
+                    className="rounded border border-white/10 bg-[#080d18] px-2.5 py-1 text-gray-300 hover:bg-white/5 disabled:opacity-40"
+                  >
+                    Next 500 ▶
+                  </button>
+                  <button
+                    type="button"
+                    disabled={candleWindowLoading}
+                    onClick={() =>
+                      void loadCandleWindow({
+                        offset: Math.max(0, results.processed_candles - 500),
+                        limit: 500,
+                      })
+                    }
+                    className="rounded border border-white/10 bg-[#080d18] px-2.5 py-1 text-gray-300 hover:bg-white/5 disabled:opacity-40"
+                  >
+                    Latest ⏭
+                  </button>
+                </div>
+              )}
             </div>
 
             {displayedCandles.length > 0 ? (
@@ -1328,6 +1506,21 @@ export default function BacktestingPage() {
                 candles={displayedCandles}
                 markers={displayedMarkers}
                 activePositions={displayedActivePositions}
+                selectedTrade={
+                  selectedTrade &&
+                  selectedTrade.entry_price !== null &&
+                  selectedTrade.stop_loss !== null &&
+                  selectedTrade.take_profit !== null
+                    ? {
+                        trade_id: selectedTrade.trade_id,
+                        direction: selectedTrade.direction,
+                        entry_price: selectedTrade.entry_price,
+                        stop_loss: selectedTrade.stop_loss,
+                        take_profit: selectedTrade.take_profit,
+                        exit_price: selectedTrade.exit_price,
+                      }
+                    : null
+                }
                 currentTimestamp={
                   results
                     ? displayedCandles[displayedCandles.length - 1]?.timestamp
@@ -1346,37 +1539,98 @@ export default function BacktestingPage() {
                 </p>
               </div>
             )}
-          </section>
 
-          {/* Equity Chart */}
-          <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-semibold">
-                  Historical Equity Curve{" "}
-                  <span className="ml-2 text-xs font-normal text-blue-400">
-                    Equity (solid) · Balance (dashed)
-                  </span>
-                </h2>
-                <p className="mt-1 text-sm text-gray-400">
-                  Mark-to-market account equity across the selected historical
-                  simulation period.
-                </p>
-              </div>
-            </div>
-
-            {displayedEquityCurve.length > 0 ? (
-              <EquityChart equityCurve={displayedEquityCurve} />
-            ) : (
-              <div className="flex h-[280px] flex-col items-center justify-center rounded-lg border border-dashed border-white/10 bg-[#080d18]">
-                <p className="text-sm font-medium text-gray-300">
-                  {isRunActive
-                    ? "Simulation in progress..."
-                    : "No historical equity curve yet"}
-                </p>
-                <p className="mt-1 text-xs text-gray-500">
-                  Run a backtest to plot historical equity and balance.
-                </p>
+            {/* Selected Trade Details */}
+            {selectedTrade && (
+              <div className="rounded-lg border border-blue-500/30 bg-[#080d18] p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-white">
+                      Selected Trade: {selectedTrade.trade_id}
+                    </span>
+                    <span
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        selectedTrade.direction === "BUY"
+                          ? "bg-emerald-500/15 text-emerald-400"
+                          : "bg-red-500/15 text-red-400"
+                      }`}
+                    >
+                      {selectedTrade.direction}
+                    </span>
+                    <span className="rounded bg-blue-500/15 px-2 py-0.5 font-mono text-blue-300">
+                      Volume:{" "}
+                      {selectedTrade.volume !== null && selectedTrade.volume !== undefined
+                        ? `${selectedTrade.volume.toFixed(2)} lot`
+                        : "—"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTrade(null)}
+                    className="rounded border border-white/10 px-2 py-1 text-gray-400 hover:text-white"
+                  >
+                    Clear Selection
+                  </button>
+                </div>
+                <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+                  <div>
+                    <div className="text-gray-400">Entry Time</div>
+                    <div className="text-gray-200 mt-0.5">
+                      {formatTimestamp(
+                        selectedTrade.entry_timestamp || selectedTrade.signal_timestamp
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Entry Price</div>
+                    <div className="font-mono text-gray-200 mt-0.5">
+                      {formatNumber(selectedTrade.entry_price)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Exit Time</div>
+                    <div className="text-gray-200 mt-0.5">
+                      {formatTimestamp(selectedTrade.exit_timestamp)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Exit Price</div>
+                    <div className="font-mono text-gray-200 mt-0.5">
+                      {formatNumber(selectedTrade.exit_price)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Stop Loss</div>
+                    <div className="font-mono text-red-300 mt-0.5">
+                      {formatNumber(selectedTrade.stop_loss)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Take Profit</div>
+                    <div className="font-mono text-emerald-300 mt-0.5">
+                      {formatNumber(selectedTrade.take_profit)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">Exit Reason</div>
+                    <div className="text-gray-200 mt-0.5">
+                      {selectedTrade.exit_reason || selectedTrade.status || "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-gray-400">P&amp;L / Risk</div>
+                    <div className="font-mono text-gray-200 mt-0.5">
+                      {selectedTrade.realized_pnl !== null &&
+                      selectedTrade.realized_pnl !== undefined
+                        ? formatMoney(selectedTrade.realized_pnl)
+                        : "—"}
+                      {selectedTrade.risk_amount !== null &&
+                      selectedTrade.risk_amount !== undefined
+                        ? ` (Risk ${formatMoney(selectedTrade.risk_amount)})`
+                        : ""}
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
           </section>
@@ -1549,8 +1803,18 @@ export default function BacktestingPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/[0.05]">
-                    {activeTrades.map((trade) => (
-                      <tr key={trade.trade_id} className="hover:bg-white/[0.02]">
+                    {activeTrades.map((trade) => {
+                      const isSelected = selectedTrade?.trade_id === trade.trade_id;
+                      return (
+                      <tr
+                        key={trade.trade_id}
+                        onClick={() => handleSelectTrade(trade)}
+                        className={`cursor-pointer transition ${
+                          isSelected
+                            ? "bg-blue-500/15"
+                            : "hover:bg-white/[0.04]"
+                        }`}
+                      >
                         <td className="px-4 py-3 font-mono text-gray-300">
                           {trade.trade_id}
                         </td>
@@ -1565,8 +1829,10 @@ export default function BacktestingPage() {
                             {trade.direction}
                           </span>
                         </td>
-                        <td className="px-4 py-3 text-gray-300">
-                          {formatNumber(trade.volume, 2)}
+                        <td className="px-4 py-3 font-mono text-gray-300">
+                          {trade.volume !== null && trade.volume !== undefined
+                            ? `${trade.volume.toFixed(2)} lot`
+                            : "—"}
                         </td>
                         <td className="px-4 py-3">
                           <div className="text-gray-200">
@@ -1615,7 +1881,8 @@ export default function BacktestingPage() {
                           )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

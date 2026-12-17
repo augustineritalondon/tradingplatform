@@ -15,6 +15,7 @@ from typing import Any
 
 from app.services.risk_manager import (
     validate_daily_limits,
+    validate_fixed_volume,
     validate_risk_config,
 )
 
@@ -208,6 +209,37 @@ class BacktestingAccountSimulator:
         loss_per_lot_dec = (price_distance_dec / tick_size_dec) * tick_value_dec
         total_risk_per_lot_dec = loss_per_lot_dec + commission_per_lot_dec
 
+        sizing_mode = self.config.risk_config.get("sizing_mode", "RISK_BASED")
+        if sizing_mode == "FIXED_LOT":
+            fixed_check = validate_fixed_volume(
+                fixed_lot_size=self.config.risk_config.get("fixed_lot_size"),
+                min_volume=spec.min_volume,
+                max_volume=spec.max_volume,
+                volume_step=spec.volume_step,
+            )
+            if not fixed_check["valid"]:
+                return {
+                    "approved": False,
+                    "message": fixed_check["message"],
+                }
+
+            volume_dec = Decimal(str(fixed_check["volume"]))
+            estimated_sl_loss_dec = loss_per_lot_dec * volume_dec
+            estimated_commission_dec = commission_per_lot_dec * volume_dec
+            estimated_total_risk_dec = (
+                estimated_sl_loss_dec + estimated_commission_dec
+            )
+            estimated_risk = float(estimated_total_risk_dec)
+            return {
+                "approved": True,
+                "volume": float(volume_dec),
+                "sizing_mode": "FIXED_LOT",
+                "risk_amount": estimated_risk,
+                "estimated_sl_loss": float(estimated_sl_loss_dec),
+                "estimated_commission": float(estimated_commission_dec),
+                "estimated_risk": estimated_risk,
+            }
+
         raw_volume_dec = risk_amount_dec / total_risk_per_lot_dec
         volume_steps = (raw_volume_dec / volume_step_dec).to_integral_value(
             rounding=ROUND_FLOOR
@@ -242,6 +274,7 @@ class BacktestingAccountSimulator:
         return {
             "approved": True,
             "volume": float(volume_dec),
+            "sizing_mode": "RISK_BASED",
             "risk_amount": risk_amount,
             "estimated_sl_loss": float(estimated_sl_loss_dec),
             "estimated_commission": float(estimated_commission_dec),

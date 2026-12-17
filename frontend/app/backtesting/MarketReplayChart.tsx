@@ -40,6 +40,7 @@ export type ActiveTradeLevel = {
   entry_price: number;
   stop_loss: number;
   take_profit: number;
+  exit_price?: number | null;
 };
 
 type MarketReplayChartProps = {
@@ -47,6 +48,7 @@ type MarketReplayChartProps = {
   candles: ReplayCandle[];
   markers: ReplayTradeMarker[];
   activePositions: ActiveTradeLevel[];
+  selectedTrade?: ActiveTradeLevel | null;
   currentTimestamp?: string | null;
 };
 
@@ -61,6 +63,7 @@ export default function MarketReplayChart({
   candles,
   markers,
   activePositions,
+  selectedTrade,
   currentTimestamp,
 }: MarketReplayChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -196,19 +199,28 @@ export default function MarketReplayChart({
           });
         } else {
           const isTp = m.exit_reason === "TAKE_PROFIT";
+          const isSl = m.exit_reason === "STOP_LOSS";
           chartMarkers.push({
             time: t,
             position: m.direction === "BUY" ? "aboveBar" : "belowBar",
-            color: isTp ? "#3b82f6" : "#f59e0b",
-            shape: "circle",
-            text: isTp ? `TP ${m.trade_id}` : `SL ${m.trade_id}`,
+            color: isTp ? "#3b82f6" : isSl ? "#f59e0b" : "#a855f7",
+            shape: isTp ? "circle" : isSl ? "square" : "circle",
+            text: isTp
+              ? `TP ${m.trade_id}`
+              : isSl
+              ? `SL ${m.trade_id}`
+              : `EXIT ${m.trade_id}`,
           });
         }
       }
 
       chartMarkers.sort((a, b) => Number(a.time) - Number(b.time));
       markersPlugin.setMarkers(chartMarkers);
-      chart.timeScale().scrollToRealTime();
+      if (selectedTrade) {
+        chart.timeScale().fitContent();
+      } else {
+        chart.timeScale().scrollToRealTime();
+      }
     }
 
     for (const line of priceLinesRef.current) {
@@ -216,7 +228,8 @@ export default function MarketReplayChart({
     }
     priceLinesRef.current = [];
 
-    for (const pos of activePositions) {
+    const levelsToDraw = selectedTrade ? [selectedTrade] : activePositions;
+    for (const pos of levelsToDraw) {
       priceLinesRef.current.push(
         series.createPriceLine({
           price: pos.entry_price,
@@ -243,8 +256,20 @@ export default function MarketReplayChart({
           title: `TP (${pos.trade_id})`,
         })
       );
+      if (typeof pos.exit_price === "number" && Number.isFinite(pos.exit_price)) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: pos.exit_price,
+            color: "#a855f7",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `Exit (${pos.trade_id})`,
+          })
+        );
+      }
     }
-  }, [candles, markers, activePositions]);
+  }, [candles, markers, activePositions, selectedTrade]);
 
   const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
   const displayTime = (currentTimestamp || latestCandle?.timestamp || "—")

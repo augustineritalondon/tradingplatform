@@ -14,6 +14,8 @@ interface RiskConfig {
   max_daily_loss: number;
   max_open_trades: number;
   max_trades_per_day: number;
+  sizing_mode?: "RISK_BASED" | "FIXED_LOT";
+  fixed_lot_size?: number | null;
 }
 
 interface RiskConfigResponse {
@@ -81,6 +83,8 @@ export default function RiskManagementPage() {
   const [maxDailyLoss, setMaxDailyLoss] = useState<string>("");
   const [maxOpenTrades, setMaxOpenTrades] = useState<string>("");
   const [maxTradesPerDay, setMaxTradesPerDay] = useState<string>("");
+  const [sizingMode, setSizingMode] = useState<"RISK_BASED" | "FIXED_LOT">("RISK_BASED");
+  const [fixedLotSize, setFixedLotSize] = useState<string>("0.5");
 
   const [isLoadingConfig, setIsLoadingConfig] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -115,6 +119,15 @@ export default function RiskManagementPage() {
     setMaxDailyLoss(String(payload.config.max_daily_loss));
     setMaxOpenTrades(String(payload.config.max_open_trades));
     setMaxTradesPerDay(String(payload.config.max_trades_per_day));
+    setSizingMode(
+      payload.config.sizing_mode === "FIXED_LOT" ? "FIXED_LOT" : "RISK_BASED"
+    );
+    if (
+      typeof payload.config.fixed_lot_size === "number" &&
+      Number.isFinite(payload.config.fixed_lot_size)
+    ) {
+      setFixedLotSize(String(payload.config.fixed_lot_size));
+    }
   }, []);
 
   const fetchRiskConfig = useCallback(
@@ -237,6 +250,12 @@ export default function RiskManagementPage() {
     if (!Number.isInteger(mtpd) || mtpd < 1) {
       errors.push("Maximum trades per day must be an integer of at least 1.");
     }
+    if (sizingMode === "FIXED_LOT") {
+      const fls = Number(fixedLotSize);
+      if (!Number.isFinite(fls) || fls <= 0) {
+        errors.push("Fixed lot size must be a finite positive number.");
+      }
+    }
     return errors;
   }, [
     isLoadingConfig,
@@ -246,16 +265,23 @@ export default function RiskManagementPage() {
     maxDailyLoss,
     maxOpenTrades,
     maxTradesPerDay,
+    sizingMode,
+    fixedLotSize,
   ]);
 
   const hasUnsavedChanges = useMemo(() => {
     if (!savedConfig) return false;
+    const savedMode = savedConfig.sizing_mode === "FIXED_LOT" ? "FIXED_LOT" : "RISK_BASED";
+    const savedLot = savedConfig.fixed_lot_size ?? null;
+    const currentLot = sizingMode === "FIXED_LOT" ? Number(fixedLotSize) : savedLot;
     return (
       Number(riskPerTrade) !== savedConfig.risk_per_trade ||
       Number(riskRewardRatio) !== savedConfig.risk_reward_ratio ||
       Number(maxDailyLoss) !== savedConfig.max_daily_loss ||
       Number(maxOpenTrades) !== savedConfig.max_open_trades ||
-      Number(maxTradesPerDay) !== savedConfig.max_trades_per_day
+      Number(maxTradesPerDay) !== savedConfig.max_trades_per_day ||
+      sizingMode !== savedMode ||
+      (sizingMode === "FIXED_LOT" && currentLot !== savedLot)
     );
   }, [
     savedConfig,
@@ -264,6 +290,8 @@ export default function RiskManagementPage() {
     maxDailyLoss,
     maxOpenTrades,
     maxTradesPerDay,
+    sizingMode,
+    fixedLotSize,
   ]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -283,6 +311,9 @@ export default function RiskManagementPage() {
           max_daily_loss: Number(maxDailyLoss),
           max_open_trades: Number(maxOpenTrades),
           max_trades_per_day: Number(maxTradesPerDay),
+          sizing_mode: sizingMode,
+          fixed_lot_size:
+            sizingMode === "FIXED_LOT" ? Number(fixedLotSize) : null,
         }),
       });
       const json = await res.json();
@@ -534,6 +565,57 @@ export default function RiskManagementPage() {
           ) : (
             <form onSubmit={handleSave} className="space-y-5">
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                  <label className="block text-xs font-medium text-gray-200">
+                    Position Sizing Mode
+                  </label>
+                  <select
+                    value={sizingMode}
+                    onChange={(e) => {
+                      setSizingMode(
+                        e.target.value === "FIXED_LOT" ? "FIXED_LOT" : "RISK_BASED"
+                      );
+                      setSaveSuccess(null);
+                    }}
+                    className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="RISK_BASED">Risk-Based Sizing (%)</option>
+                    <option value="FIXED_LOT">Fixed Lot Size</option>
+                  </select>
+                  <p className="text-[11px] text-gray-400">
+                    Active:{" "}
+                    <strong className="text-blue-300">
+                      {sizingMode === "FIXED_LOT"
+                        ? `Fixed Lot (${fixedLotSize || "—"} lot)`
+                        : `Risk-Based (${riskPerTrade || "—"}%)`}
+                    </strong>
+                    . Applied to both backtesting and trade analysis.
+                  </p>
+                </div>
+
+                {sizingMode === "FIXED_LOT" && (
+                  <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
+                    <label className="block text-xs font-medium text-gray-200">
+                      Fixed Lot Size (lots)
+                    </label>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={fixedLotSize}
+                      onChange={(e) => {
+                        setFixedLotSize(e.target.value);
+                        setSaveSuccess(null);
+                      }}
+                      className="w-full rounded-lg border border-white/10 bg-[#101827] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"
+                    />
+                    <p className="text-[11px] text-gray-400">
+                      Must align with symbol MT5 min, max, and volume step. Never silently
+                      adjusted.
+                    </p>
+                  </div>
+                )}
+
                 <div className="rounded-lg border border-white/[0.07] bg-[#080d18] p-4 space-y-2">
                   <label className="block text-xs font-medium text-gray-200">
                     Risk per Trade (%)

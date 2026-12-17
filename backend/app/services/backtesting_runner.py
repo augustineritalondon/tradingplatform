@@ -21,7 +21,8 @@ from app.services.backtesting_strategy import (
     DEFAULT_STRATEGY_REGISTRY,
     StrategyRegistry,
 )
-from app.services.risk_manager import DEFAULT_RISK_CONFIG
+from app.services.risk_config_store import get_effective_risk_config
+from app.services.risk_manager import DEFAULT_RISK_CONFIG, validate_fixed_volume
 from app.services.strategy_config_store import (
     ALLOWED_ENTRY_TIMEFRAMES,
     get_effective_strategy_config,
@@ -142,13 +143,14 @@ def get_backtesting_metadata(
             "symbol_spec": dict(spec),
         })
 
+    effective_risk = get_effective_risk_config()
     return {
         "strategies": strategies,
         "instruments": instruments,
         "risk_defaults": {
             "initial_balance": 10000.0,
             "commission_per_lot": 0.0,
-            **DEFAULT_RISK_CONFIG,
+            **effective_risk,
         },
         "risk_constraints": {
             "risk_per_trade": {"min": 0.01, "max": 1.0},
@@ -158,6 +160,7 @@ def get_backtesting_metadata(
             "max_trades_per_day": {"min": 1, "type": "int"},
             "initial_balance": {"gt": 0},
             "commission_per_lot": {"min": 0.0},
+            "sizing_modes": ["RISK_BASED", "FIXED_LOT"],
         },
     }
 
@@ -206,6 +209,8 @@ class BacktestRunner:
         max_trades_per_day: int,
         commission_per_lot: float = 0.0,
         entry_timeframe: str | None = None,
+        sizing_mode: str | None = None,
+        fixed_lot_size: float | None = None,
     ) -> dict[str, Any]:
         if self._shutdown_event.is_set():
             raise BacktestCapacityError("Backtesting runner is shutting down")
@@ -263,12 +268,33 @@ class BacktestRunner:
             volume_step=spec_dict["volume_step"],
             commission_per_lot=commission_per_lot,
         )
+        effective_risk = get_effective_risk_config()
+        resolved_sizing_mode = (
+            sizing_mode if sizing_mode is not None else effective_risk["sizing_mode"]
+        )
+        resolved_fixed_lot = (
+            fixed_lot_size
+            if sizing_mode is not None
+            else effective_risk["fixed_lot_size"]
+        )
+        if resolved_sizing_mode == "FIXED_LOT":
+            fixed_check = validate_fixed_volume(
+                fixed_lot_size=resolved_fixed_lot,
+                min_volume=spec_dict["min_volume"],
+                max_volume=spec_dict["max_volume"],
+                volume_step=spec_dict["volume_step"],
+            )
+            if not fixed_check["valid"]:
+                raise ValueError(fixed_check["message"])
+
         risk_config = {
             "risk_per_trade": risk_per_trade,
             "risk_reward_ratio": risk_reward_ratio,
             "max_daily_loss": max_daily_loss,
             "max_open_trades": max_open_trades,
             "max_trades_per_day": max_trades_per_day,
+            "sizing_mode": resolved_sizing_mode,
+            "fixed_lot_size": resolved_fixed_lot,
         }
         account_config = BacktestAccountConfig(
             initial_balance=initial_balance,
@@ -434,6 +460,7 @@ class BacktestRunner:
             replay.advance(start_dt, allow_trading=False)
 
             equity_curve: list[dict[str, Any]] = []
+            all_candles: list[dict[str, Any]] = []
             replay_candles: deque[dict[str, Any]] = deque(
                 maxlen=MAX_REPLAY_CANDLES
             )
@@ -450,13 +477,15 @@ class BacktestRunner:
 
                 decision_time = candle["timestamp"] + timedelta(minutes=1)
                 step = replay.advance(decision_time)
-                replay_candles.append({
+                candle_payload = {
                     "timestamp": candle["timestamp"].isoformat(),
                     "open": float(candle["open"]),
                     "high": float(candle["high"]),
                     "low": float(candle["low"]),
                     "close": float(candle["close"]),
-                })
+                }
+                all_candles.append(candle_payload)
+                replay_candles.append(candle_payload)
                 exec_info = step.get("execution") or {}
                 acct = step.get("account")
 
@@ -626,6 +655,7 @@ class BacktestRunner:
                 run["progress_pct"] = 100.0
                 run["elapsed_seconds"] = elapsed_total
                 run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                run["all_candles"] = all_candles
                 run["results"] = results_payload
 
         except _BacktestCancelled:
@@ -685,6 +715,72 @@ class BacktestRunner:
                 )
 
             return dict(run["results"])
+
+    def get_run_candles(
+        self,
+        run_id: str,
+        *,
+        offset: int | None = None,
+        limit: int = 500,
+        center_timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        if limit < 1 or limit > 2000:
+            raise ValueError("limit must be between 1 and 2000")
+        if offset is not None and offset < 0:
+            raise ValueError("offset must be >= 0")
+
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise BacktestNotFoundError(f"Unknown backtest run: {run_id}")
+
+            all_candles = run.get("all_candles")
+            if all_candles is None:
+                snap = run.get("progress_snapshot") or {}
+                all_candles = list(snap.get("candles", ()))
+            total = len(all_candles)
+
+        if total == 0:
+            return {
+                "run_id": run_id,
+                "total_candles": 0,
+                "offset": 0,
+                "limit": limit,
+                "candles": [],
+                "window_start": None,
+                "window_end": None,
+            }
+
+        resolved_offset = offset
+        if center_timestamp is not None:
+            target_ts = center_timestamp.strip()
+            if target_ts.endswith("Z"):
+                target_ts = target_ts[:-1]
+            # Find the closest candle timestamp index
+            match_idx = 0
+            for idx, c in enumerate(all_candles):
+                c_ts = c["timestamp"]
+                if c_ts >= target_ts:
+                    match_idx = idx
+                    break
+                match_idx = idx
+            resolved_offset = max(0, min(total - limit, match_idx - (limit // 2)))
+
+        if resolved_offset is None:
+            resolved_offset = max(0, total - limit)
+        else:
+            resolved_offset = min(resolved_offset, max(0, total - 1))
+
+        window = all_candles[resolved_offset : resolved_offset + limit]
+        return {
+            "run_id": run_id,
+            "total_candles": total,
+            "offset": resolved_offset,
+            "limit": limit,
+            "candles": window,
+            "window_start": window[0]["timestamp"] if window else None,
+            "window_end": window[-1]["timestamp"] if window else None,
+        }
 
     def get_run_progress(self, run_id: str) -> dict[str, Any]:
         with self._lock:

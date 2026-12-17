@@ -42,12 +42,16 @@ initialize_risk_config_table()
 
 
 def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
+    sizing_mode = raw.get("sizing_mode", "RISK_BASED")
+    fixed_lot = raw.get("fixed_lot_size")
     return {
         "risk_per_trade": float(raw["risk_per_trade"]),
         "risk_reward_ratio": float(raw["risk_reward_ratio"]),
         "max_daily_loss": float(raw["max_daily_loss"]),
         "max_open_trades": int(raw["max_open_trades"]),
         "max_trades_per_day": int(raw["max_trades_per_day"]),
+        "sizing_mode": str(sizing_mode),
+        "fixed_lot_size": float(fixed_lot) if fixed_lot is not None else None,
     }
 
 
@@ -58,6 +62,8 @@ def _is_default_config(config: dict[str, Any]) -> bool:
         and config["max_daily_loss"] == DEFAULT_RISK_CONFIG["max_daily_loss"]
         and config["max_open_trades"] == DEFAULT_RISK_CONFIG["max_open_trades"]
         and config["max_trades_per_day"] == DEFAULT_RISK_CONFIG["max_trades_per_day"]
+        and config["sizing_mode"] == DEFAULT_RISK_CONFIG["sizing_mode"]
+        and config["fixed_lot_size"] == DEFAULT_RISK_CONFIG["fixed_lot_size"]
     )
 
 

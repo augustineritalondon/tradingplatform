@@ -1,7 +1,7 @@
 """FastAPI router for historical backtesting metadata, runs, and results."""
 
 from datetime import date
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.backtesting_runner import (
@@ -53,6 +53,8 @@ class CreateBacktestRunRequest(BaseModel):
     max_trades_per_day: int = Field(ge=1)
     commission_per_lot: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     entry_timeframe: str | None = None
+    sizing_mode: str | None = None
+    fixed_lot_size: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
 
 
 @router.get("/metadata")
@@ -84,6 +86,8 @@ def create_backtesting_run(
             max_trades_per_day=payload.max_trades_per_day,
             commission_per_lot=payload.commission_per_lot,
             entry_timeframe=payload.entry_timeframe,
+            sizing_mode=payload.sizing_mode,
+            fixed_lot_size=payload.fixed_lot_size,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -159,5 +163,32 @@ def read_backtesting_run_results(
     except BacktestNotReadyError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get("/runs/{run_id}/candles")
+def read_backtesting_run_candles(
+    run_id: str,
+    offset: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=500, ge=1, le=2000),
+    center_timestamp: str | None = Query(default=None),
+    runner: BacktestRunner = Depends(get_backtest_runner),
+):
+    try:
+        return runner.get_run_candles(
+            run_id,
+            offset=offset,
+            limit=limit,
+            center_timestamp=center_timestamp,
+        )
+    except BacktestNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc

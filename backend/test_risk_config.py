@@ -42,6 +42,8 @@ def test_save_retrieve_restart_and_reset(isolated_risk_db):
         "max_daily_loss": 1.5,
         "max_open_trades": 1,
         "max_trades_per_day": 3,
+        "sizing_mode": "RISK_BASED",
+        "fixed_lot_size": None,
     }
 
     put_res = client.put("/risk/config", json=updated)
