@@ -739,3 +739,8 @@ async def analyze_live_market(symbol: str):
         response["execution_instruction"] = instruction_result
 
     return response
+
+
+# EMA Flow routes
+from app.api.ema_flow import router as ema_flow_router
+app.include_router(ema_flow_router)
