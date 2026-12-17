@@ -211,3 +211,47 @@ def test_historical_replay_downsampling_preserves_endpoints(
         assert result["points"][0]["timestamp"] == (
             m5[0]["timestamp"] + timedelta(minutes=5)
         ).isoformat()
+
+
+def test_entry_candle_cannot_see_h4_flow_that_closes_later():
+    start = datetime(2025, 1, 1)
+
+    h4 = [make_candle(start, 100)]
+    entry = [
+        make_candle(start + timedelta(minutes=230), 100),
+        make_candle(start + timedelta(minutes=235), 101),
+    ]
+
+    replay = EMAFlowBacktestingReplay(
+        {"H4": h4, "M5": entry},
+        entry_timeframe="M5",
+    )
+
+    observed_flow_states = []
+
+    def fake_update_h4(candle):
+        replay.flow = {
+            "flow_state": "BULLISH_FLOW",
+            "reason": "TEST_H4_CLOSE",
+            "last_closed_candle_timestamp": candle["timestamp"],
+        }
+
+    def fake_update_entry(candle):
+        observed_flow_states.append(replay.flow["flow_state"])
+        replay.entry_context = {
+            "success": True,
+            "status": "READY",
+            "timeframe": "M5",
+            "last_closed_candle_timestamp": candle["timestamp"],
+        }
+
+    replay._update_h4 = fake_update_h4
+    replay._update_entry = fake_update_entry
+
+    snapshot = replay.advance(start + timedelta(hours=4))
+
+    assert observed_flow_states == ["NO_FLOW", "BULLISH_FLOW"]
+    assert snapshot is not None
+    assert snapshot["flow"]["flow_state"] == "BULLISH_FLOW"
+    assert snapshot["timestamp"] == start + timedelta(hours=4)
+    assert replay.decision_count == 2

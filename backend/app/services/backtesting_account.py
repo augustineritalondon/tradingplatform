@@ -281,6 +281,71 @@ class BacktestingAccountSimulator:
             "estimated_risk": estimated_risk,
         }
 
+    def evaluate_no_sl_entry(
+        self,
+        *,
+        direction: str,
+        open_trades_count: int,
+        fixed_volume: float | None = None,
+    ) -> dict[str, Any]:
+        """Approve a no-stop-loss entry using validated fixed volume.
+
+        This path deliberately does not calculate or report stop-loss risk.
+        When no volume is supplied, the broker's minimum volume is used.
+        """
+        if self.balance <= 0 or self.equity <= 0 or self.day_start_equity <= 0:
+            return {
+                "approved": False,
+                "message": (
+                    "Account balance, equity, and day_start_equity "
+                    "must be positive"
+                ),
+            }
+
+        if direction not in ("BUY", "SELL"):
+            return {
+                "approved": False,
+                "message": "Direction must be BUY or SELL",
+            }
+
+        limits = validate_daily_limits(
+            daily_loss_percentage=self.daily_loss_percentage,
+            open_trades=open_trades_count,
+            trades_today=self.trades_today,
+            config=self.config.risk_config,
+        )
+        if not limits["allowed"]:
+            return {
+                "approved": False,
+                "message": limits["message"],
+            }
+
+        spec = self.config.symbol_spec
+        requested_volume = (
+            spec.min_volume if fixed_volume is None else fixed_volume
+        )
+        volume_check = validate_fixed_volume(
+            fixed_lot_size=requested_volume,
+            min_volume=spec.min_volume,
+            max_volume=spec.max_volume,
+            volume_step=spec.volume_step,
+        )
+        if not volume_check["valid"]:
+            return {
+                "approved": False,
+                "message": volume_check["message"],
+            }
+
+        volume = float(volume_check["volume"])
+        estimated_commission = spec.commission_per_lot * volume
+
+        return {
+            "approved": True,
+            "volume": volume,
+            "sizing_mode": "NO_SL_FIXED_LOT",
+            "estimated_commission": estimated_commission,
+        }
+
     def record_trade_open(self) -> None:
         self.trades_today += 1
 

@@ -778,3 +778,69 @@ def test_intrabar_tp_hit_does_not_count_as_opening_gap_exit():
     assert len(ev2["closed"]) == 1
     assert ev2["closed"][0]["exit_reason"] == "TAKE_PROFIT"
     assert ev2["closed"][0]["exit_price"] == pytest.approx(104.0)
+
+
+def test_no_sl_entry_uses_broker_minimum_without_inventing_risk():
+    spec = make_symbol_spec(commission_per_lot=2.0)
+    account = BacktestingAccountSimulator(
+        BacktestAccountConfig(1000.0, spec, dict(DEFAULT_RISK_CONFIG))
+    )
+    account.on_new_candle(datetime(2026, 12, 1, 10, 0))
+
+    result = account.evaluate_no_sl_entry(
+        direction="BUY",
+        open_trades_count=0,
+    )
+
+    assert result["approved"] is True
+    assert result["volume"] == spec.min_volume
+    assert result["sizing_mode"] == "NO_SL_FIXED_LOT"
+    assert result["estimated_commission"] == pytest.approx(
+        spec.commission_per_lot * spec.min_volume
+    )
+    assert "risk_amount" not in result
+    assert "estimated_sl_loss" not in result
+    assert "estimated_risk" not in result
+
+
+def test_no_sl_entry_validates_fixed_volume_and_direction():
+    spec = make_symbol_spec()
+    account = BacktestingAccountSimulator(
+        BacktestAccountConfig(1000.0, spec, dict(DEFAULT_RISK_CONFIG))
+    )
+    account.on_new_candle(datetime(2026, 12, 1, 10, 0))
+
+    invalid_volume = account.evaluate_no_sl_entry(
+        direction="BUY",
+        open_trades_count=0,
+        fixed_volume=0.001,
+    )
+    invalid_direction = account.evaluate_no_sl_entry(
+        direction="HOLD",
+        open_trades_count=0,
+    )
+
+    assert invalid_volume["approved"] is False
+    assert invalid_direction["approved"] is False
+
+
+def test_no_sl_entry_respects_daily_trade_limits():
+    risk_config = dict(DEFAULT_RISK_CONFIG, max_trades_per_day=1)
+    account = BacktestingAccountSimulator(
+        BacktestAccountConfig(1000.0, make_symbol_spec(), risk_config)
+    )
+    account.on_new_candle(datetime(2026, 12, 1, 10, 0))
+
+    first = account.evaluate_no_sl_entry(
+        direction="BUY",
+        open_trades_count=0,
+    )
+    assert first["approved"] is True
+
+    account.record_trade_open()
+
+    second = account.evaluate_no_sl_entry(
+        direction="SELL",
+        open_trades_count=0,
+    )
+    assert second["approved"] is False

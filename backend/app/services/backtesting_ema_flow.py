@@ -222,24 +222,34 @@ class EMAFlowBacktestingReplay:
         clock_result = self.clock.advance(decision_time)
         newly_closed = clock_result["newly_closed"]
 
-        for candle in newly_closed.get("H4", []):
-            self._update_h4(candle)
+        events = []
+        for timeframe in ("H4", self.entry_timeframe):
+            duration = timedelta(minutes=TIMEFRAME_MINUTES[timeframe])
+            priority = 0 if timeframe == "H4" else 1
 
-        entry_candles = newly_closed.get(self.entry_timeframe, [])
-        if not entry_candles:
-            return None
+            for candle in newly_closed.get(timeframe, []):
+                close_time = candle["timestamp"] + duration
+                events.append((close_time, priority, timeframe, candle))
+
+        events.sort(key=lambda event: (event[0], event[1]))
 
         snapshot = None
-        for candle in entry_candles:
+        for close_time, _, timeframe, candle in events:
+            if timeframe == "H4":
+                self._update_h4(candle)
+                continue
+
             self._update_entry(candle)
             self.decision_count += 1
+
             allowed = {
                 "BULLISH_FLOW": "BUY_ONLY",
                 "BEARISH_FLOW": "SELL_ONLY",
                 "NO_FLOW": "NO_NEW_ENTRIES",
             }.get(self.flow.get("flow_state"), "NO_NEW_ENTRIES")
+
             snapshot = {
-                "timestamp": decision_time,
+                "timestamp": close_time,
                 "symbol": self.symbol,
                 "strategy": "EMA_FLOW",
                 "mode": "ANALYSIS_ONLY",
@@ -250,6 +260,7 @@ class EMAFlowBacktestingReplay:
                 "decision_count": self.decision_count,
                 "trade_signal": None,
             }
+
         return snapshot
 
 
