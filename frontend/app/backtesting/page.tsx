@@ -252,7 +252,6 @@ export default function BacktestingPage() {
   const [strategyId, setStrategyId] = useState("");
   const isEMAFlowSelected = strategyId === "ema_flow";
   const [entryTimeframe, setEntryTimeframe] = useState("M5");
-  const [emaFlowEntryTimeframe, setEmaFlowEntryTimeframe] = useState("M5");
   const [emaFlowReplay, setEmaFlowReplay] = useState<EMAFlowReplayResult | null>(null);
   const [emaFlowReplayLoading, setEmaFlowReplayLoading] = useState(false);
   const [emaFlowReplayError, setEmaFlowReplayError] = useState<string | null>(null);
@@ -581,7 +580,7 @@ export default function BacktestingPage() {
             symbol,
             start_date: startDate,
             end_date: endDate,
-            entry_timeframe: emaFlowEntryTimeframe,
+            entry_timeframe: entryTimeframe,
             max_points: 2000,
           }),
         }
@@ -610,18 +609,6 @@ export default function BacktestingPage() {
     e.preventDefault();
     if (isRunActive || !strategyId || !symbol) return;
 
-    if (strategyId === "ema_flow") {
-      setRunStatus(null);
-      setProgressData(null);
-      setResults(null);
-      setCandleWindow(null);
-      setSelectedTrade(null);
-      setSubmitError(null);
-      setResultsError(null);
-      await handleRunEMAFlowReplay();
-      return;
-    }
-
     setSubmitError(null);
     setProgressData(null);
     setResults(null);
@@ -640,7 +627,7 @@ export default function BacktestingPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           strategy_id: strategyId,
-          entry_timeframe: selectedStrategy?.supported_entry_timeframes?.length
+          entry_timeframe: isEMAFlowSelected || selectedStrategy?.supported_entry_timeframes?.length
             ? entryTimeframe
             : undefined,
           symbol,
@@ -983,7 +970,6 @@ export default function BacktestingPage() {
                     disabled={isRunActive || !metadata?.strategies.length}
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   >
-                    <option value="ema_flow">EMA Flow (ema_flow)</option>
                     <option value="ema_flow">EMA Flow</option>
                   {metadata?.strategies.map((item) => (
                       <option key={item.strategy_id} value={item.strategy_id}>
@@ -999,8 +985,8 @@ export default function BacktestingPage() {
                       EMA Flow Entry Timeframe
                     </label>
                     <select
-                      value={emaFlowEntryTimeframe}
-                      onChange={(e) => setEmaFlowEntryTimeframe(e.target.value)}
+                      value={entryTimeframe}
+                      onChange={(e) => setEntryTimeframe(e.target.value)}
                       disabled={isRunActive || emaFlowReplayLoading}
                       className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                     >
@@ -1010,7 +996,7 @@ export default function BacktestingPage() {
                   </div>
                 )}
 
-                {selectedStrategy?.supported_entry_timeframes &&
+                {!isEMAFlowSelected && selectedStrategy?.supported_entry_timeframes &&
                   selectedStrategy.supported_entry_timeframes.length > 0 && (
                     <div>
                       <label className="mb-2 block text-sm text-gray-400">
@@ -1089,8 +1075,8 @@ export default function BacktestingPage() {
                   />
                 </div>
 
-{!isEMAFlowSelected && (
-                <>
+<>
+
                 <div>
                   <label className="mb-2 block text-sm text-gray-400">
                     Starting balance ($)
@@ -1272,9 +1258,7 @@ export default function BacktestingPage() {
                 }
                 className="rounded-lg bg-blue-600 px-5 py-3 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/40 disabled:text-white/60"
               >
-                {isEMAFlowSelected
-                  ? emaFlowReplayLoading ? "Analysing History..." : "Run Analysis"
-                  : isRunActive ? "Running Backtest..." : "Run Backtest"}
+                {isRunActive ? "Running Backtest..." : "Run Backtest"}
               </button>
             </div>
           </form>
@@ -1285,12 +1269,22 @@ export default function BacktestingPage() {
                 <div>
                   <h2 className="text-base font-semibold">EMA Flow Historical Analysis</h2>
                   <p className="mt-1 text-sm text-gray-400">
-                    H4 market flow with {emaFlowEntryTimeframe} indicator context. Analysis only; no trade simulation.
+                    H4 market flow with {entryTimeframe} indicator context. Analysis only; no trade simulation.
                   </p>
                 </div>
-                <span className="rounded-md bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300">
-                  ANALYSIS ONLY
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-md bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300">
+                    ANALYSIS ONLY
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRunEMAFlowReplay()}
+                    disabled={emaFlowReplayLoading || isRunActive || !symbol || !startDate || !endDate}
+                    className="rounded-lg border border-blue-500/30 px-3 py-2 text-xs font-medium text-blue-300 hover:bg-blue-500/10 disabled:opacity-50"
+                  >
+                    {emaFlowReplayLoading ? "Analysing..." : "Run Flow Analysis"}
+                  </button>
+                </div>
               </div>
 
               {emaFlowReplayError && (
@@ -2147,7 +2141,6 @@ export default function BacktestingPage() {
             )}
           </section>
             </>
-          )}
 
         </div>
       </main>

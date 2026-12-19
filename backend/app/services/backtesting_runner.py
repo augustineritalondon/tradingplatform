@@ -335,14 +335,23 @@ class BacktestRunner:
             commission_per_lot=commission_per_lot,
         )
         effective_risk = get_effective_risk_config()
-        resolved_sizing_mode = (
-            sizing_mode if sizing_mode is not None else effective_risk["sizing_mode"]
-        )
-        resolved_fixed_lot = (
-            fixed_lot_size
-            if sizing_mode is not None
-            else effective_risk["fixed_lot_size"]
-        )
+        if strategy_id == "ema_flow":
+            # EMA Flow uses risk-based sizing whenever a confirmed swing
+            # provides a protective stop. No-swing entries use the separate
+            # no_swing_fixed_lot_size execution setting.
+            resolved_sizing_mode = "RISK_BASED"
+            resolved_fixed_lot = None
+        else:
+            resolved_sizing_mode = (
+                sizing_mode
+                if sizing_mode is not None
+                else effective_risk["sizing_mode"]
+            )
+            resolved_fixed_lot = (
+                fixed_lot_size
+                if sizing_mode is not None
+                else effective_risk["fixed_lot_size"]
+            )
         if resolved_sizing_mode == "FIXED_LOT":
             fixed_check = validate_fixed_volume(
                 fixed_lot_size=resolved_fixed_lot,
