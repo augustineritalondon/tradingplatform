@@ -18,6 +18,8 @@ type StrategyOption = {
   decision_timeframe: string;
   supported_entry_timeframes?: string[];
   default_entry_timeframe?: string;
+  supported_range_filters?: string[];
+  default_range_filter?: string;
 };
 
 type SymbolSpec = {
@@ -118,6 +120,22 @@ type TradeRecord = {
   risk_amount?: number | null;
   commission?: number | null;
   realized_pnl?: number | null;
+  exit_mode?: string | null;
+  swing_type?: string | null;
+  h4_ema9?: number | null;
+  h4_ema21?: number | null;
+  h4_atr14?: number | null;
+  separation_atr?: number | null;
+  ema21_slope_atr?: number | null;
+  filter_classification?: string | null;
+  r_multiple?: number | null;
+  mae?: number | null;
+  mfe?: number | null;
+  holding_seconds?: number | null;
+  spread_at_entry?: number | null;
+  spread_at_exit?: number | null;
+  swing_center_timestamp?: string | null;
+  swing_confirmation_timestamp?: string | null;
 };
 
 type BacktestResults = {
@@ -154,7 +172,50 @@ type BacktestResults = {
     open_trades: number;
     pending_signals: number;
     rejected_trades: number;
+    filtered_signals?: number;
+    skipped_signals?: number;
   };
+  signal_stats?: {
+    total_strong_signals: number;
+    buy_signals: number;
+    sell_signals: number;
+    accepted_signals: number;
+    blocked_signals: number;
+    range_blocked: number;
+    uncertain_blocked: number;
+    slope_conflict_blocked: number;
+    skipped_open_position: number;
+    rejected_invalid_data: number;
+  };
+  swing_stats?: {
+    count: number;
+    sl_exits: number;
+    tp_exits: number;
+    opposite_crossover_exits: number;
+    win_rate: number;
+    net_r: number;
+    average_r: number;
+    profit_factor_r: number | null;
+  };
+  no_swing_stats?: {
+    count: number;
+    buy_count: number;
+    sell_count: number;
+    winning_count: number;
+    losing_count: number;
+    opposite_crossover_exits: number;
+    net_price_movement: number;
+    average_price_movement: number;
+    largest_loss: number;
+    max_mae: number;
+    average_mae: number;
+    max_mfe: number;
+    average_holding_seconds: number;
+    longest_holding_seconds: number;
+    open_at_end: number;
+  };
+  filtered_signals?: Array<Record<string, unknown>>;
+  skipped_signals?: Array<Record<string, unknown>>;
   closed_trades: TradeRecord[];
   open_trades: TradeRecord[];
   pending_signals: TradeRecord[];
@@ -163,12 +224,13 @@ type BacktestResults = {
   config?: {
     strategy_id?: string;
     entry_timeframe?: string | null;
+    range_filter?: string | null;
     decision_timeframe?: string;
     [key: string]: unknown;
   };
 };
 
-type TradeTab = "closed" | "open" | "pending" | "rejected";
+type TradeTab = "closed" | "open" | "swing" | "no_swing" | "pending" | "rejected";
 
 type EMAFlowReplayPoint = {
   timestamp: string;
@@ -251,7 +313,9 @@ export default function BacktestingPage() {
 
   const [strategyId, setStrategyId] = useState("");
   const isEMAFlowSelected = strategyId === "ema_flow";
+  const isIndicatorEMACrossoverSelected = strategyId === "indicator_ema_crossover";
   const [entryTimeframe, setEntryTimeframe] = useState("M5");
+  const [rangeFilter, setRangeFilter] = useState("BASELINE");
   const [emaFlowReplay, setEmaFlowReplay] = useState<EMAFlowReplayResult | null>(null);
   const [emaFlowReplayLoading, setEmaFlowReplayLoading] = useState(false);
   const [emaFlowReplayError, setEmaFlowReplayError] = useState<string | null>(null);
@@ -627,9 +691,13 @@ export default function BacktestingPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           strategy_id: strategyId,
-          entry_timeframe: isEMAFlowSelected || selectedStrategy?.supported_entry_timeframes?.length
-            ? entryTimeframe
-            : undefined,
+          entry_timeframe:
+            isEMAFlowSelected ||
+            isIndicatorEMACrossoverSelected ||
+            selectedStrategy?.supported_entry_timeframes?.length
+              ? entryTimeframe
+              : undefined,
+          range_filter: isIndicatorEMACrossoverSelected ? rangeFilter : undefined,
           symbol,
           start_date: startDate,
           end_date: endDate,
@@ -713,6 +781,10 @@ export default function BacktestingPage() {
         return results.closed_trades;
       case "open":
         return results.open_trades;
+      case "swing":
+        return results.closed_trades.filter((t) => t.exit_mode === "swing");
+      case "no_swing":
+        return results.closed_trades.filter((t) => t.exit_mode === "no_swing");
       case "pending":
         return results.pending_signals;
       case "rejected":
@@ -996,11 +1068,32 @@ export default function BacktestingPage() {
                   </div>
                 )}
 
+                {isIndicatorEMACrossoverSelected && (
+                  <div>
+                    <label className="mb-2 block text-sm text-gray-400">
+                      Range Filter Candidate
+                    </label>
+                    <select
+                      value={rangeFilter}
+                      onChange={(e) => setRangeFilter(e.target.value)}
+                      disabled={isRunActive}
+                      className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
+                    >
+                      <option value="BASELINE">Baseline (No Filter)</option>
+                      <option value="A">Candidate A (sep ≥ 0.15, |slope| ≥ 0.10)</option>
+                      <option value="B">Candidate B (sep ≥ 0.20, |slope| ≥ 0.10)</option>
+                      <option value="C">Candidate C (sep ≥ 0.25, |slope| ≥ 0.15)</option>
+                    </select>
+                  </div>
+                )}
+
                 {!isEMAFlowSelected && selectedStrategy?.supported_entry_timeframes &&
                   selectedStrategy.supported_entry_timeframes.length > 0 && (
                     <div>
                       <label className="mb-2 block text-sm text-gray-400">
-                        SMC Entry Mode
+                        {isIndicatorEMACrossoverSelected
+                          ? "Entry Timeframe"
+                          : "SMC Entry Mode"}
                       </label>
                       <select
                         value={entryTimeframe}
@@ -1074,8 +1167,6 @@ export default function BacktestingPage() {
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   />
                 </div>
-
-<>
 
                 <div>
                   <label className="mb-2 block text-sm text-gray-400">
@@ -1234,8 +1325,6 @@ export default function BacktestingPage() {
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   />
                 </div>
-                </>
-                )}
               </div>
             )}
 
@@ -2001,6 +2090,12 @@ export default function BacktestingPage() {
                   [
                     ["closed", `Closed (${results?.counts.closed_trades ?? 0})`],
                     ["open", `Open (${results?.counts.open_trades ?? 0})`],
+                    ...(results?.swing_stats
+                      ? ([
+                          ["swing", `Swing (${results.swing_stats.count})`],
+                          ["no_swing", `No-Swing (${results.no_swing_stats?.count ?? 0})`],
+                        ] as const)
+                      : ([] as const)),
                     [
                       "pending",
                       `Pending (${results?.counts.pending_signals ?? 0})`,
@@ -2141,6 +2236,7 @@ export default function BacktestingPage() {
             )}
           </section>
             </>
+          )}
 
         </div>
       </main>

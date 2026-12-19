@@ -131,6 +131,22 @@ def get_backtesting_metadata(
                 else ema_flow_timeframes[0]
             ),
         })
+        strategies.append({
+            "strategy_id": "indicator_ema_crossover",
+            "display_name": "Indicator EMA Crossover",
+            "required_timeframes": ["H4", *ema_flow_timeframes],
+            "decision_timeframe": (
+                "M5" if "M5" in ema_flow_timeframes
+                else ema_flow_timeframes[0]
+            ),
+            "supported_entry_timeframes": ema_flow_timeframes,
+            "default_entry_timeframe": (
+                "M5" if "M5" in ema_flow_timeframes
+                else ema_flow_timeframes[0]
+            ),
+            "supported_range_filters": ["BASELINE", "A", "B", "C"],
+            "default_range_filter": "BASELINE",
+        })
 
     instruments = []
     for symbol, spec in sorted(VERIFIED_SYMBOL_SPECS.items()):
@@ -230,6 +246,7 @@ class BacktestRunner:
         max_trades_per_day: int,
         commission_per_lot: float = 0.0,
         entry_timeframe: str | None = None,
+        range_filter: str | None = None,
         sizing_mode: str | None = None,
         fixed_lot_size: float | None = None,
         no_swing_fixed_lot_size: float | None = None,
@@ -241,11 +258,35 @@ class BacktestRunner:
             raise ValueError("start_date must be on or before end_date")
 
         resolved_entry_tf: str | None = None
+        resolved_range_filter: str | None = None
         run_strategy: BacktestingStrategy | str
         strategy_required_timeframes: tuple[str, ...]
         decision_timeframe: str
 
-        if strategy_id == "ema_flow":
+        if strategy_id == "indicator_ema_crossover":
+            from app.services.backtesting_indicator_ema_crossover import (
+                ALLOWED_RANGE_FILTERS,
+            )
+
+            resolved_entry_tf = entry_timeframe or "M5"
+            if resolved_entry_tf not in ("M5", "M15"):
+                raise ValueError(
+                    "Indicator EMA Crossover entry_timeframe must be M5 or M15"
+                )
+            resolved_range_filter = (range_filter or "BASELINE").upper().strip()
+            if resolved_range_filter not in ALLOWED_RANGE_FILTERS:
+                raise ValueError(
+                    f"range_filter must be one of {list(ALLOWED_RANGE_FILTERS)}"
+                )
+            if no_swing_fixed_lot_size is not None:
+                raise ValueError(
+                    "no_swing_fixed_lot_size is only configurable for EMA Flow"
+                )
+            run_strategy = "indicator_ema_crossover"
+            strategy_required_timeframes = ("H4", resolved_entry_tf)
+            decision_timeframe = resolved_entry_tf
+
+        elif strategy_id == "ema_flow":
             resolved_entry_tf = entry_timeframe or "M5"
             if resolved_entry_tf not in ("M5", "M15"):
                 raise ValueError("EMA Flow entry_timeframe must be M5 or M15")
@@ -385,6 +426,7 @@ class BacktestRunner:
         config_payload = {
             "strategy_id": strategy_id,
             "entry_timeframe": resolved_entry_tf,
+            "range_filter": resolved_range_filter,
             "decision_timeframe": decision_timeframe,
             "no_swing_fixed_lot_size": resolved_no_swing_volume,
             "symbol": symbol,
@@ -522,6 +564,161 @@ class BacktestRunner:
             total_candles = len(tradable_m1)
             with self._lock:
                 self._runs[run_id]["total_candles"] = total_candles
+
+            if config_payload["strategy_id"] == "indicator_ema_crossover":
+                from app.services.backtesting_indicator_ema_crossover import (
+                    IndicatorEMACrossoverReplay,
+                )
+
+                iec_replay = IndicatorEMACrossoverReplay(
+                    timeframe_data=bounded_data,
+                    entry_timeframe=config_payload["entry_timeframe"],
+                    range_filter=config_payload["range_filter"] or "BASELINE",
+                    symbol=symbol,
+                    execution_config=execution_config,
+                    account_config=account_config,
+                    start_time=start_dt,
+                    end_exclusive=end_exclusive,
+                )
+                iec_replay.warm_up(start_dt)
+
+                all_candles = []
+                replay_candles = deque(maxlen=MAX_REPLAY_CANDLES)
+                recent_events = deque(maxlen=MAX_RECENT_EVENTS)
+
+                for idx, candle in enumerate(tradable_m1, start=1):
+                    if self._shutdown_event.is_set():
+                        raise RuntimeError("Backtest cancelled during shutdown")
+                    if cancel_event.is_set():
+                        raise _BacktestCancelled()
+
+                    decision_time = candle["timestamp"] + timedelta(minutes=1)
+                    step_events = iec_replay.process_m1_candle(candle)
+                    candle_payload = {
+                        "timestamp": candle["timestamp"].isoformat(),
+                        "open": float(candle["open"]),
+                        "high": float(candle["high"]),
+                        "low": float(candle["low"]),
+                        "close": float(candle["close"]),
+                    }
+                    all_candles.append(candle_payload)
+                    replay_candles.append(candle_payload)
+
+                    for opened in step_events["opened"]:
+                        recent_events.append({
+                            "event_type": "ENTRY",
+                            "trade_id": opened["trade_id"],
+                            "symbol": opened["symbol"],
+                            "direction": opened["direction"],
+                            "price": opened["entry_price"],
+                            "stop_loss": opened["stop_loss"],
+                            "take_profit": opened["take_profit"],
+                            "volume": opened.get("volume"),
+                            "timestamp": opened["entry_timestamp"],
+                            "exit_reason": None,
+                            "realized_pnl": None,
+                        })
+                    for closed in step_events["closed"]:
+                        recent_events.append({
+                            "event_type": "EXIT",
+                            "trade_id": closed["trade_id"],
+                            "symbol": closed["symbol"],
+                            "direction": closed["direction"],
+                            "price": closed["exit_price"],
+                            "stop_loss": closed["stop_loss"],
+                            "take_profit": closed["take_profit"],
+                            "volume": closed.get("volume"),
+                            "timestamp": closed["exit_timestamp"],
+                            "exit_reason": closed["exit_reason"],
+                            "realized_pnl": closed.get("realized_pnl"),
+                        })
+
+                    if idx % PROGRESS_PUBLISH_INTERVAL == 0 or idx == total_candles:
+                        summary_so_far = iec_replay.build_summary()
+                        perf = summary_so_far["performance"]
+                        acct = summary_so_far["account"]
+                        snapshot_payload = {
+                            "current_timestamp": decision_time.isoformat(),
+                            "balance": acct["balance"],
+                            "equity": acct["equity"],
+                            "unrealized_pnl": acct["unrealized_pnl"],
+                            "current_drawdown": acct["max_drawdown"],
+                            "current_drawdown_pct": acct["max_drawdown_pct"],
+                            "max_drawdown": acct["max_drawdown"],
+                            "max_drawdown_pct": acct["max_drawdown_pct"],
+                            "closed_trades": perf["total_trades"],
+                            "winning_trades": perf["winning_trades"],
+                            "losing_trades": perf["losing_trades"],
+                            "win_rate": perf["win_rate"],
+                            "open_trades_count": 1 if iec_replay.open_trade else 0,
+                            "active_positions": (
+                                [
+                                    {
+                                        "trade_id": iec_replay.open_trade["trade_id"],
+                                        "direction": iec_replay.open_trade["direction"],
+                                        "entry_price": iec_replay.open_trade["entry_price"],
+                                        "stop_loss": iec_replay.open_trade["stop_loss"],
+                                        "take_profit": iec_replay.open_trade["take_profit"],
+                                        "entry_timestamp": iec_replay.open_trade["entry_timestamp"],
+                                        "volume": iec_replay.open_trade["volume"],
+                                    }
+                                ]
+                                if iec_replay.open_trade is not None
+                                else []
+                            ),
+                            "candles": list(replay_candles),
+                            "equity_curve": list(summary_so_far["equity_curve"]),
+                            "recent_events": list(recent_events),
+                        }
+                        with self._lock:
+                            run = self._runs[run_id]
+                            run["processed_candles"] = idx
+                            run["progress_pct"] = round((idx / total_candles) * 100.0, 2)
+                            run["elapsed_seconds"] = round(perf_counter() - started_perf, 3)
+                            run["progress_snapshot"] = snapshot_payload
+
+                final_summary = iec_replay.build_summary()
+                elapsed_total = round(perf_counter() - started_perf, 3)
+                results_payload = {
+                    "mode": "HISTORICAL_SIMULATION",
+                    "run_id": run_id,
+                    "config": config_payload,
+                    "decision_count": iec_replay.decision_count,
+                    "processed_candles": total_candles,
+                    "elapsed_seconds": elapsed_total,
+                    "performance": final_summary["performance"],
+                    "account": final_summary["account"],
+                    "signal_stats": final_summary["signal_stats"],
+                    "swing_stats": final_summary["swing_stats"],
+                    "no_swing_stats": final_summary["no_swing_stats"],
+                    "data_validation": final_summary["data_validation"],
+                    "counts": {
+                        "closed_trades": len(final_summary["closed_trades"]),
+                        "open_trades": len(final_summary["open_trades"]),
+                        "pending_signals": 0,
+                        "rejected_trades": len(final_summary["rejected_trades"]),
+                        "filtered_signals": len(final_summary["filtered_signals"]),
+                        "skipped_signals": len(final_summary["skipped_signals"]),
+                    },
+                    "closed_trades": final_summary["closed_trades"],
+                    "open_trades": final_summary["open_trades"],
+                    "pending_signals": [],
+                    "rejected_trades": final_summary["rejected_trades"],
+                    "filtered_signals": final_summary["filtered_signals"],
+                    "skipped_signals": final_summary["skipped_signals"],
+                    "candles": list(replay_candles),
+                    "equity_curve": final_summary["equity_curve"],
+                }
+                with self._lock:
+                    run = self._runs[run_id]
+                    run["status"] = "COMPLETED"
+                    run["processed_candles"] = total_candles
+                    run["progress_pct"] = 100.0
+                    run["elapsed_seconds"] = elapsed_total
+                    run["finished_at"] = datetime.now(timezone.utc).isoformat()
+                    run["all_candles"] = all_candles
+                    run["results"] = results_payload
+                return
 
             if config_payload["strategy_id"] == "ema_flow":
                 from app.services.backtesting_ema_flow_trade_replay import (
