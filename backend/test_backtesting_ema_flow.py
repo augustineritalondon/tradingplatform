@@ -86,7 +86,7 @@ def test_replay_does_not_use_h4_candle_before_it_closes(replay_data):
     replay.advance(first_h4_close - timedelta(seconds=1))
 
     assert replay.h4_count == 0
-    assert replay.flow["flow_state"] == "NO_FLOW"
+    assert replay.flow["market_direction"] == "UNKNOWN"
 
     replay.advance(first_h4_close)
     assert replay.h4_count == 1
@@ -231,13 +231,14 @@ def test_entry_candle_cannot_see_h4_flow_that_closes_later():
 
     def fake_update_h4(candle):
         replay.flow = {
-            "flow_state": "BULLISH_FLOW",
+            "market_direction": "BULLISH",
+            "is_consolidating": False,
             "reason": "TEST_H4_CLOSE",
             "last_closed_candle_timestamp": candle["timestamp"],
         }
 
     def fake_update_entry(candle):
-        observed_flow_states.append(replay.flow["flow_state"])
+        observed_flow_states.append(replay.flow["market_direction"])
         replay.entry_context = {
             "success": True,
             "status": "READY",
@@ -250,8 +251,8 @@ def test_entry_candle_cannot_see_h4_flow_that_closes_later():
 
     snapshot = replay.advance(start + timedelta(hours=4))
 
-    assert observed_flow_states == ["NO_FLOW", "BULLISH_FLOW"]
+    assert observed_flow_states == ["UNKNOWN", "BULLISH"]
     assert snapshot is not None
-    assert snapshot["flow"]["flow_state"] == "BULLISH_FLOW"
+    assert snapshot["flow"]["market_direction"] == "BULLISH"
     assert snapshot["timestamp"] == start + timedelta(hours=4)
     assert replay.decision_count == 2

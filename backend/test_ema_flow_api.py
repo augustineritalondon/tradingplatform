@@ -57,8 +57,11 @@ def test_ema_flow_endpoint_uses_closed_h4_candles_only():
     data = response.json()
     assert data["success"] is True
     assert data["strategy"] == "EMA_FLOW"
-    assert data["flow_state"] == "BULLISH_FLOW"
+    assert data["market_direction"] == "BULLISH"
+    assert data["is_consolidating"] is False
     assert data["allowed_direction"] == "BUY_ONLY"
+    assert data["analysis"]["ema20"] > data["analysis"]["ema50"]
+    assert data["analysis"]["separation_atr"] >= 0.10
     assert data["candles_received"] == 100
     assert data["closed_candles_used"] == 99
     assert data["analysis"]["last_closed_candle_timestamp"] == candles[-2]["timestamp"]
@@ -77,8 +80,10 @@ def test_ema_flow_endpoint_returns_no_new_entries_without_flow():
 
     assert response.status_code == 200
     data = response.json()
-    assert data["flow_state"] == "NO_FLOW"
+    assert data["market_direction"] in ("BULLISH", "BEARISH", "NEUTRAL")
+    assert data["is_consolidating"] is True
     assert data["allowed_direction"] == "NO_NEW_ENTRIES"
+    assert data["analysis"]["separation_atr"] < 0.10
 
 
 def test_ema_flow_endpoint_reports_missing_h4_data():

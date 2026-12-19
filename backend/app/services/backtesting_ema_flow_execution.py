@@ -123,8 +123,7 @@ class EMAFlowExecutionSimulator:
         if not isinstance(signal_timestamp, datetime):
             raise ValueError("signal_timestamp must be a datetime")
         eligible = any(
-            t["exit_mode"] == "OPPOSITE_CROSSOVER"
-            and (trade_id is None or t["trade_id"] == trade_id)
+            trade_id is None or t["trade_id"] == trade_id
             for t in self.open_trades
         )
         if not eligible:
@@ -242,9 +241,10 @@ class EMAFlowExecutionSimulator:
                 continue
             targets = [
                 t for t in self.open_trades
-                if t["exit_mode"] == "OPPOSITE_CROSSOVER"
-                and (pending["trade_id"] is None
-                     or t["trade_id"] == pending["trade_id"])
+                if (
+                    pending["trade_id"] is None
+                    or t["trade_id"] == pending["trade_id"]
+                )
             ]
             for trade in targets:
                 price = bid_o if trade["direction"] == "BUY" else ask_o

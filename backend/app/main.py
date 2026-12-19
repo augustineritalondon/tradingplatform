@@ -335,19 +335,26 @@ async def get_ema_flow(symbol: str):
 
     analysis = analyze_h4_flow(closed_candles)
 
-    flow_state = analysis["flow_state"]
-    allowed_direction = {
-        "BULLISH_FLOW": "BUY_ONLY",
-        "BEARISH_FLOW": "SELL_ONLY",
-        "NO_FLOW": "NO_NEW_ENTRIES",
-    }[flow_state]
+    market_direction = analysis["market_direction"]
+    is_consolidating = analysis["is_consolidating"]
+
+    if (
+        is_consolidating
+        or market_direction not in ("BULLISH", "BEARISH")
+    ):
+        allowed_direction = "NO_NEW_ENTRIES"
+    elif market_direction == "BULLISH":
+        allowed_direction = "BUY_ONLY"
+    else:
+        allowed_direction = "SELL_ONLY"
 
     return {
         "success": True,
         "symbol": symbol,
         "timeframe": "H4",
         "strategy": "EMA_FLOW",
-        "flow_state": flow_state,
+        "market_direction": market_direction,
+        "is_consolidating": is_consolidating,
         "allowed_direction": allowed_direction,
         "candles_received": len(all_candles),
         "closed_candles_used": len(closed_candles),
