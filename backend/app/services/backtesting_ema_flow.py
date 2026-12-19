@@ -209,7 +209,13 @@ class EMAFlowBacktestingReplay:
             },
         }
 
-    def advance(self, decision_time: datetime) -> dict[str, Any] | None:
+    def advance_all(self, decision_time: datetime) -> list[dict[str, Any]]:
+        """Return one snapshot for every newly closed entry candle.
+
+        H4 and entry-timeframe candles are processed in chronological order.
+        When they close at the same instant, H4 is processed first so the
+        entry decision uses the H4 candle that has just become available.
+        """
         clock_result = self.clock.advance(decision_time)
         newly_closed = clock_result["newly_closed"]
 
@@ -223,8 +229,8 @@ class EMAFlowBacktestingReplay:
                 events.append((close_time, priority, timeframe, candle))
 
         events.sort(key=lambda event: (event[0], event[1]))
+        snapshots = []
 
-        snapshot = None
         for close_time, _, timeframe, candle in events:
             if timeframe == "H4":
                 self._update_h4(candle)
@@ -243,7 +249,7 @@ class EMAFlowBacktestingReplay:
             else:
                 allowed = "SELL_ONLY"
 
-            snapshot = {
+            snapshots.append({
                 "timestamp": close_time,
                 "symbol": self.symbol,
                 "strategy": "EMA_FLOW",
@@ -254,9 +260,17 @@ class EMAFlowBacktestingReplay:
                 "entry_context": dict(self.entry_context),
                 "decision_count": self.decision_count,
                 "trade_signal": None,
-            }
+                # Preserve the exact candle for consumers processing
+                # several decisions in one replay advance.
+                "entry_candle": dict(candle),
+            })
 
-        return snapshot
+        return snapshots
+
+    def advance(self, decision_time: datetime) -> dict[str, Any] | None:
+        """Backward-compatible API returning the latest decision snapshot."""
+        snapshots = self.advance_all(decision_time)
+        return snapshots[-1] if snapshots else None
 
 
 def run_ema_flow_historical_replay(

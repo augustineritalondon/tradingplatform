@@ -66,12 +66,10 @@ class EMAFlowTradeBacktestingReplay:
         *,
         allow_trading: bool,
     ) -> dict[str, Any]:
-        candle = self.analysis.clock.latest_closed.get(
-            self.entry_timeframe
-        )
+        candle = snapshot.get("entry_candle")
         if candle is None:
             raise RuntimeError(
-                "EMA Flow analysis produced a decision without a closed entry candle"
+                "EMA Flow decision snapshot is missing its closed entry candle"
             )
 
         entry_context = snapshot.get("entry_context") or {}
@@ -143,8 +141,8 @@ class EMAFlowTradeBacktestingReplay:
             if close_time >= start_time:
                 break
 
-            snapshot = self.analysis.advance(close_time)
-            if snapshot is not None:
+            snapshots = self.analysis.advance_all(close_time)
+            for snapshot in snapshots:
                 self._consume_entry_decision(
                     snapshot,
                     allow_trading=False,
@@ -165,29 +163,53 @@ class EMAFlowTradeBacktestingReplay:
                 "Call warm_up(start_time) before advancing the EMA Flow replay"
             )
 
-        analysis_snapshot = self.analysis.advance(decision_time)
+        analysis_snapshots = self.analysis.advance_all(decision_time)
         signals = None
-
-        if analysis_snapshot is not None:
-            signals = self._consume_entry_decision(
-                analysis_snapshot,
-                allow_trading=allow_trading,
-            )
-
-        m1_result = self.m1_clock.advance(decision_time)
         events = {
             "opened": [],
             "closed": [],
             "rejected": [],
         }
+        processed_m1 = []
+
+        def process_m1_until(timestamp: datetime) -> dict[str, Any]:
+            result = self.m1_clock.advance(timestamp)
+            candles = result["newly_closed"].get("M1", [])
+            processed_m1.extend(candles)
+
+            if allow_trading:
+                for candle in candles:
+                    candle_events = self.execution.process_m1_candle(candle)
+                    for event_name in events:
+                        events[event_name].extend(
+                            candle_events.get(event_name, [])
+                        )
+
+            return result
 
         if allow_trading:
-            for candle in m1_result["newly_closed"].get("M1", []):
-                candle_events = self.execution.process_m1_candle(candle)
-                for event_name in events:
-                    events[event_name].extend(
-                        candle_events.get(event_name, [])
-                    )
+            # Interleave M1 execution with each entry-timeframe decision.
+            # This prevents later signals from being queued before earlier
+            # M1 candles have had a chance to execute prior signals.
+            for analysis_snapshot in analysis_snapshots:
+                process_m1_until(analysis_snapshot["timestamp"])
+                signals = self._consume_entry_decision(
+                    analysis_snapshot,
+                    allow_trading=True,
+                )
+
+            final_m1_result = process_m1_until(decision_time)
+        else:
+            for analysis_snapshot in analysis_snapshots:
+                signals = self._consume_entry_decision(
+                    analysis_snapshot,
+                    allow_trading=False,
+                )
+
+            final_m1_result = self.m1_clock.advance(decision_time)
+            processed_m1.extend(
+                final_m1_result["newly_closed"].get("M1", [])
+            )
 
         execution_snapshot = self.execution.snapshot()
         execution_payload = {
@@ -198,9 +220,12 @@ class EMAFlowTradeBacktestingReplay:
         return {
             "decision_time": decision_time,
             "decision_count": self.decision_count,
-            "newly_closed": m1_result["newly_closed"],
-            "latest_closed": m1_result["latest_closed"],
-            "analysis": analysis_snapshot,
+            "newly_closed": {
+                **final_m1_result["newly_closed"],
+                "M1": processed_m1,
+            },
+            "latest_closed": final_m1_result["latest_closed"],
+            "analysis": analysis_snapshots[-1] if analysis_snapshots else None,
             "strategy": signals,
             "execution": execution_payload,
             "account": execution_snapshot.get("account"),

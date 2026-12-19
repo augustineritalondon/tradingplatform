@@ -971,7 +971,7 @@ export default function BacktestingPage() {
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   >
                     <option value="ema_flow">EMA Flow</option>
-                  {metadata?.strategies.map((item) => (
+                  {metadata?.strategies.filter((item) => item.strategy_id !== "ema_flow").map((item) => (
                       <option key={item.strategy_id} value={item.strategy_id}>
                         {item.display_name} ({item.strategy_id})
                       </option>

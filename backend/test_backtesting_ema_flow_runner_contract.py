@@ -5,7 +5,7 @@ from app.services.backtesting_runner import BacktestRunner
 
 
 CSV_HEADER = (
-    "timestamp,open,high,low,close,tick_volume,spread,real_volume\\n"
+    "timestamp,open,high,low,close,tick_volume,spread,real_volume\n"
 )
 
 
