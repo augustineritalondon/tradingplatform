@@ -250,6 +250,7 @@ export default function BacktestingPage() {
   const [metadataError, setMetadataError] = useState<string | null>(null);
 
   const [strategyId, setStrategyId] = useState("");
+  const isEMAFlowSelected = strategyId === "ema_flow";
   const [entryTimeframe, setEntryTimeframe] = useState("M5");
   const [emaFlowEntryTimeframe, setEmaFlowEntryTimeframe] = useState("M5");
   const [emaFlowReplay, setEmaFlowReplay] = useState<EMAFlowReplayResult | null>(null);
@@ -304,7 +305,7 @@ export default function BacktestingPage() {
     if (data.strategies.length > 0) {
       let resolvedId = data.strategies[0].strategy_id;
       setStrategyId((prev) => {
-        resolvedId = data.strategies.some((s) => s.strategy_id === prev)
+        resolvedId = prev === "ema_flow" || data.strategies.some((s) => s.strategy_id === prev)
           ? prev
           : data.strategies[0].strategy_id;
         return resolvedId;
@@ -608,6 +609,18 @@ export default function BacktestingPage() {
   const handleRunBacktest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isRunActive || !strategyId || !symbol) return;
+
+    if (strategyId === "ema_flow") {
+      setRunStatus(null);
+      setProgressData(null);
+      setResults(null);
+      setCandleWindow(null);
+      setSelectedTrade(null);
+      setSubmitError(null);
+      setResultsError(null);
+      await handleRunEMAFlowReplay();
+      return;
+    }
 
     setSubmitError(null);
     setProgressData(null);
@@ -913,171 +926,6 @@ export default function BacktestingPage() {
             </div>
           )}
 
-          {/* EMA Flow analysis replay — independent from trade simulation */}
-          <section className="mb-6 overflow-hidden rounded-xl border border-white/[0.07] bg-[#101827]">
-            <div className="border-b border-white/[0.07] p-5">
-              <h2 className="text-base font-semibold">EMA Flow Historical Analysis</h2>
-              <p className="mt-1 text-sm text-gray-400">
-                Replay H4 market flow and M5/M15 indicator context. This mode
-                does not create trades or calculate trading performance.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-end gap-4 p-5">
-              <div className="min-w-[150px]">
-                <label className="mb-2 block text-sm text-gray-400">
-                  EMA Flow Entry Timeframe
-                </label>
-                <select
-                  value={emaFlowEntryTimeframe}
-                  onChange={(e) => setEmaFlowEntryTimeframe(e.target.value)}
-                  disabled={emaFlowReplayLoading}
-                  className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
-                >
-                  <option value="M5">M5</option>
-                  <option value="M15">M15</option>
-                </select>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleRunEMAFlowReplay}
-                disabled={
-                  metadataLoading ||
-                  emaFlowReplayLoading ||
-                  !symbol ||
-                  !startDate ||
-                  !endDate ||
-                  startDate > endDate
-                }
-                className="rounded-lg bg-blue-600 px-5 py-3 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/40 disabled:text-white/60"
-              >
-                {emaFlowReplayLoading ? "Analysing History..." : "Run EMA Flow Analysis"}
-              </button>
-
-              <span className="text-xs text-gray-500">
-                Uses the Instrument, Start date and End date selected below.
-              </span>
-            </div>
-
-            {emaFlowReplayError && (
-              <div className="border-t border-red-500/20 px-5 py-3 text-sm text-red-300">
-                {emaFlowReplayError}
-              </div>
-            )}
-
-            {emaFlowReplay && (
-              <div className="space-y-5 border-t border-white/[0.07] p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      {emaFlowReplay.symbol} · {emaFlowReplay.entry_timeframe} Analysis
-                    </div>
-                    <div className="mt-1 text-xs text-gray-500">
-                      {emaFlowReplay.start_date} to {emaFlowReplay.end_date}
-                    </div>
-                  </div>
-                  <span className="rounded-md bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300">
-                    ANALYSIS ONLY
-                  </span>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="rounded-lg bg-[#080d18] p-4">
-                    <div className="text-xs text-gray-500">Final H4 Flow</div>
-                    <div className="mt-1 font-semibold text-white">
-                      {emaFlowReplay.flow_summary.flow_state ?? "NO DATA"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#080d18] p-4">
-                    <div className="text-xs text-gray-500">Allowed Direction</div>
-                    <div className="mt-1 font-semibold text-white">
-                      {emaFlowReplay.flow_summary.allowed_direction}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#080d18] p-4">
-                    <div className="text-xs text-gray-500">Entry Decisions Analysed</div>
-                    <div className="mt-1 font-mono font-semibold text-white">
-                      {emaFlowReplay.decision_count.toLocaleString()}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#080d18] p-4">
-                    <div className="text-xs text-gray-500">Returned Data Points</div>
-                    <div className="mt-1 font-mono font-semibold text-white">
-                      {emaFlowReplay.returned_points.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="text-xs text-gray-500">
-                  Last closed H4 candle:{" "}
-                  {formatTimestamp(emaFlowReplay.flow_summary.last_closed_h4_timestamp)}
-                </div>
-
-                <div>
-                  <h3 className="mb-3 text-sm font-semibold text-gray-200">
-                    Historical Flow and EMA Context
-                  </h3>
-                  <div className="overflow-x-auto rounded-lg border border-white/[0.07]">
-                    <table className="w-full min-w-[850px] text-left text-xs">
-                      <thead className="bg-[#080d18] text-gray-400">
-                        <tr>
-                          <th className="px-3 py-3 font-medium">Decision Time</th>
-                          <th className="px-3 py-3 font-medium">H4 Flow</th>
-                          <th className="px-3 py-3 font-medium">Direction</th>
-                          <th className="px-3 py-3 font-medium">Entry TF</th>
-                          <th className="px-3 py-3 font-medium">EMA 9</th>
-                          <th className="px-3 py-3 font-medium">EMA 20</th>
-                          <th className="px-3 py-3 font-medium">EMA 50</th>
-                          <th className="px-3 py-3 font-medium">Context</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/[0.05]">
-                        {[...emaFlowReplay.points].reverse().slice(0, 100).map((point, index) => (
-                          <tr key={`${point.timestamp}-${index}`}>
-                            <td className="whitespace-nowrap px-3 py-3 font-mono text-gray-400">
-                              {formatTimestamp(point.timestamp)}
-                            </td>
-                            <td className="px-3 py-3 text-gray-200">
-                              {point.flow.flow_state}
-                            </td>
-                            <td className="px-3 py-3 text-gray-300">
-                              {point.allowed_direction}
-                            </td>
-                            <td className="px-3 py-3 text-gray-300">
-                              {point.entry_context.timeframe}
-                            </td>
-                            <td className="px-3 py-3 font-mono text-gray-200">
-                              {formatNumber(point.entry_context.indicators?.ema9)}
-                            </td>
-                            <td className="px-3 py-3 font-mono text-gray-200">
-                              {formatNumber(point.entry_context.indicators?.ema20)}
-                            </td>
-                            <td className="px-3 py-3 font-mono text-gray-200">
-                              {formatNumber(point.entry_context.indicators?.ema50)}
-                            </td>
-                            <td className="px-3 py-3 text-gray-400">
-                              {point.entry_context.status}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <p className="mt-2 text-xs text-gray-500">
-                    Showing the latest 100 points in reverse chronological order.
-                    The replay response retains up to 2,000 sampled points.
-                  </p>
-                </div>
-
-                <p className="text-xs text-amber-300/80">
-                  No entry or exit rules are applied. Trade count, win rate,
-                  profit factor and drawdown are intentionally unavailable.
-                </p>
-              </div>
-            )}
-          </section>
-
           {/* Configuration */}
           <form
             onSubmit={handleRunBacktest}
@@ -1087,9 +935,9 @@ export default function BacktestingPage() {
               <div>
                 <h2 className="text-base font-semibold">Backtest Configuration</h2>
                 <p className="mt-1 text-sm text-gray-400">
-                  Select a registered strategy, verified dataset, date range, and
-                  risk parameters. Position sizing is calculated dynamically from
-                  risk % and stop-loss distance.
+                  {isEMAFlowSelected
+                    ? "Select EMA Flow, instrument, entry timeframe and historical date range for analysis."
+                    : "Select a registered strategy, verified dataset, date range and risk parameters."}
                 </p>
               </div>
               {selectedStrategy && (
@@ -1124,17 +972,43 @@ export default function BacktestingPage() {
                   </label>
                   <select
                     value={strategyId}
-                    onChange={(e) => setStrategyId(e.target.value)}
+                    onChange={(e) => {
+                      setStrategyId(e.target.value);
+                      setEmaFlowReplay(null);
+                      setEmaFlowReplayError(null);
+                      setResults(null);
+                      setProgressData(null);
+                      setSubmitError(null);
+                    }}
                     disabled={isRunActive || !metadata?.strategies.length}
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   >
-                    {metadata?.strategies.map((item) => (
+                    <option value="ema_flow">EMA Flow (ema_flow)</option>
+                    <option value="ema_flow">EMA Flow</option>
+                  {metadata?.strategies.map((item) => (
                       <option key={item.strategy_id} value={item.strategy_id}>
                         {item.display_name} ({item.strategy_id})
                       </option>
                     ))}
                   </select>
                 </div>
+
+                {isEMAFlowSelected && (
+                  <div>
+                    <label className="mb-2 block text-sm text-gray-400">
+                      EMA Flow Entry Timeframe
+                    </label>
+                    <select
+                      value={emaFlowEntryTimeframe}
+                      onChange={(e) => setEmaFlowEntryTimeframe(e.target.value)}
+                      disabled={isRunActive || emaFlowReplayLoading}
+                      className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
+                    >
+                      <option value="M5">M5</option>
+                      <option value="M15">M15</option>
+                    </select>
+                  </div>
+                )}
 
                 {selectedStrategy?.supported_entry_timeframes &&
                   selectedStrategy.supported_entry_timeframes.length > 0 && (
@@ -1215,6 +1089,8 @@ export default function BacktestingPage() {
                   />
                 </div>
 
+{!isEMAFlowSelected && (
+                <>
                 <div>
                   <label className="mb-2 block text-sm text-gray-400">
                     Starting balance ($)
@@ -1372,6 +1248,8 @@ export default function BacktestingPage() {
                     className="w-full rounded-lg border border-white/10 bg-[#080d18] px-3 py-3 text-sm outline-none focus:border-blue-500 disabled:opacity-60"
                   />
                 </div>
+                </>
+                )}
               </div>
             )}
 
@@ -1386,6 +1264,7 @@ export default function BacktestingPage() {
                 disabled={
                   metadataLoading ||
                   isRunActive ||
+                  emaFlowReplayLoading ||
                   !strategyId ||
                   !symbol ||
                   !startDate ||
@@ -1393,11 +1272,128 @@ export default function BacktestingPage() {
                 }
                 className="rounded-lg bg-blue-600 px-5 py-3 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:bg-blue-600/40 disabled:text-white/60"
               >
-                {isRunActive ? "Running Backtest..." : "Run Backtest"}
+                {isEMAFlowSelected
+                  ? emaFlowReplayLoading ? "Analysing History..." : "Run Analysis"
+                  : isRunActive ? "Running Backtest..." : "Run Backtest"}
               </button>
             </div>
           </form>
 
+          {isEMAFlowSelected && (
+            <section className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#101827] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold">EMA Flow Historical Analysis</h2>
+                  <p className="mt-1 text-sm text-gray-400">
+                    H4 market flow with {emaFlowEntryTimeframe} indicator context. Analysis only; no trade simulation.
+                  </p>
+                </div>
+                <span className="rounded-md bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300">
+                  ANALYSIS ONLY
+                </span>
+              </div>
+
+              {emaFlowReplayError && (
+                <p className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
+                  {emaFlowReplayError}
+                </p>
+              )}
+
+              {emaFlowReplayLoading && (
+                <p className="mt-4 text-sm text-blue-300">Analysing historical data...</p>
+              )}
+
+              {emaFlowReplay && (
+                <div className="mt-5 space-y-5">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-lg bg-[#080d18] p-4">
+                      <p className="text-xs text-gray-500">Final H4 Flow</p>
+                      <p className="mt-1 font-semibold text-white">
+                        {emaFlowReplay.flow_summary.flow_state ?? "NO DATA"}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-[#080d18] p-4">
+                      <p className="text-xs text-gray-500">Allowed Direction</p>
+                      <p className="mt-1 font-semibold text-white">
+                        {emaFlowReplay.flow_summary.allowed_direction}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-[#080d18] p-4">
+                      <p className="text-xs text-gray-500">Entry Decisions Analysed</p>
+                      <p className="mt-1 font-mono font-semibold text-white">
+                        {emaFlowReplay.decision_count.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-[#080d18] p-4">
+                      <p className="text-xs text-gray-500">Returned Data Points</p>
+                      <p className="mt-1 font-mono font-semibold text-white">
+                        {emaFlowReplay.returned_points.toLocaleString()}
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-gray-500">
+                    {emaFlowReplay.symbol} · {emaFlowReplay.start_date} to {emaFlowReplay.end_date}
+                    {" · "}Last closed H4 candle: {formatTimestamp(emaFlowReplay.flow_summary.last_closed_h4_timestamp)}
+                  </p>
+
+                  <div>
+                    <h3 className="mb-3 text-sm font-semibold text-gray-200">
+                      Historical Flow and EMA Context
+                    </h3>
+                    <div className="overflow-x-auto rounded-lg border border-white/[0.07]">
+                      <table className="w-full min-w-[850px] text-left text-xs">
+                        <thead className="bg-[#080d18] text-gray-400">
+                          <tr>
+                            <th className="px-3 py-3 font-medium">Decision Time</th>
+                            <th className="px-3 py-3 font-medium">H4 Flow</th>
+                            <th className="px-3 py-3 font-medium">Direction</th>
+                            <th className="px-3 py-3 font-medium">Entry TF</th>
+                            <th className="px-3 py-3 font-medium">EMA 9</th>
+                            <th className="px-3 py-3 font-medium">EMA 20</th>
+                            <th className="px-3 py-3 font-medium">EMA 50</th>
+                            <th className="px-3 py-3 font-medium">Context</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                          {[...emaFlowReplay.points].reverse().slice(0, 100).map((point, index) => (
+                            <tr key={`${point.timestamp}-${index}`}>
+                              <td className="whitespace-nowrap px-3 py-3 font-mono text-gray-400">
+                                {formatTimestamp(point.timestamp)}
+                              </td>
+                              <td className="px-3 py-3 text-gray-200">{point.flow.flow_state}</td>
+                              <td className="px-3 py-3 text-gray-300">{point.allowed_direction}</td>
+                              <td className="px-3 py-3 text-gray-300">{point.entry_context.timeframe}</td>
+                              <td className="px-3 py-3 font-mono text-gray-200">
+                                {formatNumber(point.entry_context.indicators?.ema9)}
+                              </td>
+                              <td className="px-3 py-3 font-mono text-gray-200">
+                                {formatNumber(point.entry_context.indicators?.ema20)}
+                              </td>
+                              <td className="px-3 py-3 font-mono text-gray-200">
+                                {formatNumber(point.entry_context.indicators?.ema50)}
+                              </td>
+                              <td className="px-3 py-3 text-gray-400">{point.entry_context.status}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="mt-2 text-xs text-gray-500">
+                      Showing the latest 100 points in reverse chronological order.
+                    </p>
+                  </div>
+
+                  <p className="text-xs text-amber-300/80">
+                    No entry or exit rules are applied. Trade count, win rate, profit factor and drawdown are unavailable.
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+
+          {!isEMAFlowSelected && (
+            <>
           {/* Run Status & Errors */}
           {(submitError || runStatus) && (
             <section className="rounded-xl border border-white/[0.07] bg-[#101827] p-5">
@@ -2150,6 +2146,9 @@ export default function BacktestingPage() {
               </div>
             )}
           </section>
+            </>
+          )}
+
         </div>
       </main>
     </div>

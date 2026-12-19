@@ -11,18 +11,24 @@ def analyze_h4_flow(
     min_separation_atr: float = 0.10,
 ) -> dict[str, Any]:
     """
-    Classify H4 market flow using fully closed candles only.
+    Determine H4 direction from EMA20/EMA50 position.
 
-    The caller is responsible for excluding any currently forming candle.
-    Candles must be ordered oldest to newest.
+    Consolidation is determined only by EMA separation relative to ATR(14).
+    The caller must provide fully closed candles, oldest to newest.
+    No EMA slope requirements are used.
     """
-
-    if not math.isfinite(min_separation_atr) or min_separation_atr <= 0:
-        raise ValueError("min_separation_atr must be a positive finite number")
+    if (
+        not math.isfinite(min_separation_atr)
+        or min_separation_atr <= 0
+    ):
+        raise ValueError(
+            "min_separation_atr must be a positive finite number"
+        )
 
     if len(closed_candles) < 52:
         return {
-            "flow_state": "NO_FLOW",
+            "market_direction": "UNKNOWN",
+            "is_consolidating": True,
             "reason": "INSUFFICIENT_DATA",
             "candles_used": len(closed_candles),
             "minimum_candles_required": 52,
@@ -36,69 +42,55 @@ def analyze_h4_flow(
     ema50 = ema50_values[-1]
     atr14 = atr_values[-1]
 
-    if ema20 is None or ema50 is None or atr14 is None:
-        return {
-            "flow_state": "NO_FLOW",
-            "reason": "INSUFFICIENT_INDICATOR_DATA",
-            "candles_used": len(closed_candles),
-        }
-
-    if atr14 <= 0 or not all(
-        math.isfinite(value) for value in (ema20, ema50, atr14)
+    if (
+        ema20 is None
+        or ema50 is None
+        or atr14 is None
+        or not all(
+            math.isfinite(value)
+            for value in (ema20, ema50, atr14)
+        )
+        or atr14 <= 0
     ):
         return {
-            "flow_state": "NO_FLOW",
-            "reason": "INVALID_INDICATOR_VALUES",
+            "market_direction": "UNKNOWN",
+            "is_consolidating": True,
+            "reason": "INVALID_OR_INSUFFICIENT_INDICATOR_DATA",
             "candles_used": len(closed_candles),
         }
 
     separation_atr = abs(ema20 - ema50) / atr14
 
-    ema20_rising = (
-        ema20_values[-1] > ema20_values[-2]
-        and ema20_values[-2] > ema20_values[-3]
-    )
-    ema20_falling = (
-        ema20_values[-1] < ema20_values[-2]
-        and ema20_values[-2] < ema20_values[-3]
-    )
+    if ema20 > ema50:
+        direction = "BULLISH"
+    elif ema20 < ema50:
+        direction = "BEARISH"
+    else:
+        direction = "NEUTRAL"
 
-    ema50_rising = all(
-        ema50_values[index] > ema50_values[index - 1]
-        for index in range(len(ema50_values) - 2, len(ema50_values))
-    )
-    ema50_falling = all(
-        ema50_values[index] < ema50_values[index - 1]
-        for index in range(len(ema50_values) - 2, len(ema50_values))
-    )
+    is_consolidating = separation_atr < min_separation_atr
 
-    result = {
-        "flow_state": "NO_FLOW",
-        "reason": "SLOPES_NOT_ALIGNED",
+    if is_consolidating:
+        reason = "EMA_SEPARATION_COMPRESSED"
+    elif direction == "NEUTRAL":
+        reason = "EMA_VALUES_EQUAL"
+    else:
+        reason = "EMA_DIRECTION_CONFIRMED"
+
+    return {
+        "market_direction": direction,
+        "is_consolidating": is_consolidating,
+        "reason": reason,
         "ema20": ema20,
         "ema50": ema50,
         "atr14": atr14,
         "separation_atr": separation_atr,
         "minimum_separation_atr": min_separation_atr,
-        "ema20_rising": ema20_rising,
-        "ema20_falling": ema20_falling,
-        "ema50_rising": ema50_rising,
-        "ema50_falling": ema50_falling,
-        "last_closed_candle_timestamp": closed_candles[-1].get("timestamp"),
+        "last_closed_candle_timestamp": closed_candles[-1].get(
+            "timestamp"
+        ),
         "candles_used": len(closed_candles),
     }
-
-    if separation_atr < min_separation_atr:
-        result["reason"] = "EMA_SEPARATION_COMPRESSED"
-    elif ema20 > ema50 and ema20_rising and ema50_rising:
-        result["flow_state"] = "BULLISH_FLOW"
-        result["reason"] = "BULLISH_ALIGNMENT_AND_SLOPES"
-    elif ema20 < ema50 and ema20_falling and ema50_falling:
-        result["flow_state"] = "BEARISH_FLOW"
-        result["reason"] = "BEARISH_ALIGNMENT_AND_SLOPES"
-
-    return result
-
 
 
 def analyze_entry_context(

@@ -111,6 +111,27 @@ def get_backtesting_metadata(
             entry["default_entry_timeframe"] = get_effective_strategy_config()["entry_timeframe"]
         strategies.append(entry)
 
+    ema_flow_timeframes = [
+        tf for tf in ("M5", "M15")
+        if (active_dir / f"Volatility_25_Index_{tf}.csv").is_file()
+    ]
+    has_ema_flow_data = (
+        (active_dir / "Volatility_25_Index_H4.csv").is_file()
+        and bool(ema_flow_timeframes)
+    )
+    if has_ema_flow_data:
+        strategies.append({
+            "strategy_id": "ema_flow",
+            "display_name": "EMA Flow",
+            "required_timeframes": ["H4"],
+            "decision_timeframe": "M5",
+            "supported_entry_timeframes": ema_flow_timeframes,
+            "default_entry_timeframe": (
+                "M5" if "M5" in ema_flow_timeframes
+                else ema_flow_timeframes[0]
+            ),
+        })
+
     instruments = []
     for symbol, spec in sorted(VERIFIED_SYMBOL_SPECS.items()):
         available_timeframes = []
@@ -211,6 +232,7 @@ class BacktestRunner:
         entry_timeframe: str | None = None,
         sizing_mode: str | None = None,
         fixed_lot_size: float | None = None,
+        no_swing_fixed_lot_size: float | None = None,
     ) -> dict[str, Any]:
         if self._shutdown_event.is_set():
             raise BacktestCapacityError("Backtesting runner is shutting down")
@@ -218,32 +240,54 @@ class BacktestRunner:
         if start_date > end_date:
             raise ValueError("start_date must be on or before end_date")
 
-        # Validate strategy via registry.
-        try:
-            strategy = self.registry.get(strategy_id)
-        except (KeyError, ValueError) as exc:
-            raise ValueError(str(exc)) from exc
-
         resolved_entry_tf: str | None = None
-        run_strategy: BacktestingStrategy | str = strategy.strategy_id
-        if strategy.strategy_id == "smc":
-            from app.services.backtesting_smc_strategy import SMCStrategy
+        run_strategy: BacktestingStrategy | str
+        strategy_required_timeframes: tuple[str, ...]
+        decision_timeframe: str
 
-            resolved_entry_tf = (
-                entry_timeframe
-                if entry_timeframe is not None
-                else get_effective_strategy_config()["entry_timeframe"]
-            )
-            if resolved_entry_tf not in ALLOWED_ENTRY_TIMEFRAMES:
-                raise ValueError(
-                    f"entry_timeframe must be one of {list(ALLOWED_ENTRY_TIMEFRAMES)}"
+        if strategy_id == "ema_flow":
+            resolved_entry_tf = entry_timeframe or "M5"
+            if resolved_entry_tf not in ("M5", "M15"):
+                raise ValueError("EMA Flow entry_timeframe must be M5 or M15")
+            run_strategy = "ema_flow"
+            strategy_required_timeframes = ("H4", resolved_entry_tf)
+            decision_timeframe = resolved_entry_tf
+
+        else:
+            try:
+                strategy = self.registry.get(strategy_id)
+            except (KeyError, ValueError) as exc:
+                raise ValueError(str(exc)) from exc
+
+            run_strategy = strategy.strategy_id
+            strategy_required_timeframes = strategy.required_timeframes
+            decision_timeframe = strategy.decision_timeframe
+
+            if strategy.strategy_id == "smc":
+                from app.services.backtesting_smc_strategy import SMCStrategy
+
+                resolved_entry_tf = (
+                    entry_timeframe
+                    if entry_timeframe is not None
+                    else get_effective_strategy_config()["entry_timeframe"]
                 )
-            strategy = SMCStrategy(entry_timeframe=resolved_entry_tf)
-            run_strategy = strategy
-        elif entry_timeframe is not None:
-            raise ValueError(
-                f"entry_timeframe is not configurable for strategy '{strategy.strategy_id}'"
-            )
+                if resolved_entry_tf not in ALLOWED_ENTRY_TIMEFRAMES:
+                    raise ValueError(
+                        f"entry_timeframe must be one of {list(ALLOWED_ENTRY_TIMEFRAMES)}"
+                    )
+                strategy = SMCStrategy(entry_timeframe=resolved_entry_tf)
+                run_strategy = strategy
+                strategy_required_timeframes = strategy.required_timeframes
+                decision_timeframe = strategy.decision_timeframe
+            elif entry_timeframe is not None:
+                raise ValueError(
+                    f"entry_timeframe is not configurable for strategy '{strategy.strategy_id}'"
+                )
+
+            if no_swing_fixed_lot_size is not None:
+                raise ValueError(
+                    "no_swing_fixed_lot_size is only configurable for EMA Flow"
+                )
 
         # Validate symbol against verified specifications and available CSVs.
         if symbol not in VERIFIED_SYMBOL_SPECS:
@@ -251,7 +295,9 @@ class BacktestRunner:
                 f"Unsupported or unverified backtesting symbol: '{symbol}'"
             )
 
-        required_tfs = tuple(dict.fromkeys(("M1", *strategy.required_timeframes)))
+        required_tfs = tuple(
+            dict.fromkeys(("M1", *strategy_required_timeframes))
+        )
         for tf in required_tfs:
             csv_path = self.data_directory / f"{symbol.replace(' ', '_')}_{tf}.csv"
             if not csv_path.is_file():
@@ -260,6 +306,26 @@ class BacktestRunner:
                 )
 
         spec_dict = VERIFIED_SYMBOL_SPECS[symbol]
+
+        resolved_no_swing_volume = None
+        if strategy_id == "ema_flow":
+            resolved_no_swing_volume = (
+                spec_dict["min_volume"]
+                if no_swing_fixed_lot_size is None
+                else no_swing_fixed_lot_size
+            )
+            no_swing_check = validate_fixed_volume(
+                fixed_lot_size=resolved_no_swing_volume,
+                min_volume=spec_dict["min_volume"],
+                max_volume=spec_dict["max_volume"],
+                volume_step=spec_dict["volume_step"],
+            )
+            if not no_swing_check["valid"]:
+                raise ValueError(
+                    f"Invalid EMA Flow no-swing fixed lot size: "
+                    f"{no_swing_check['message']}"
+                )
+
         symbol_spec = BacktestSymbolSpec(
             tick_size=spec_dict["tick_size"],
             tick_value=spec_dict["tick_value"],
@@ -308,9 +374,10 @@ class BacktestRunner:
 
         run_id = uuid4().hex[:12]
         config_payload = {
-            "strategy_id": strategy.strategy_id,
+            "strategy_id": strategy_id,
             "entry_timeframe": resolved_entry_tf,
-            "decision_timeframe": strategy.decision_timeframe,
+            "decision_timeframe": decision_timeframe,
+            "no_swing_fixed_lot_size": resolved_no_swing_volume,
             "symbol": symbol,
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
@@ -447,17 +514,34 @@ class BacktestRunner:
             with self._lock:
                 self._runs[run_id]["total_candles"] = total_candles
 
-            replay = BacktestingReplay(
-                timeframe_data=bounded_data,
-                symbol=symbol,
-                strategy=strategy_or_id,
-                registry=self.registry,
-                execution_config=execution_config,
-                account_config=account_config,
-            )
+            if config_payload["strategy_id"] == "ema_flow":
+                from app.services.backtesting_ema_flow_trade_replay import (
+                    EMAFlowTradeBacktestingReplay,
+                )
 
-            # Warm up pre-start historical candles without generating signals or trades.
-            replay.advance(start_dt, allow_trading=False)
+                replay = EMAFlowTradeBacktestingReplay(
+                    timeframe_data=bounded_data,
+                    entry_timeframe=config_payload["entry_timeframe"],
+                    symbol=symbol,
+                    execution_config=execution_config,
+                    account_config=account_config,
+                    no_swing_fixed_volume=config_payload[
+                        "no_swing_fixed_lot_size"
+                    ],
+                )
+                replay.warm_up(start_dt)
+            else:
+                replay = BacktestingReplay(
+                    timeframe_data=bounded_data,
+                    symbol=symbol,
+                    strategy=strategy_or_id,
+                    registry=self.registry,
+                    execution_config=execution_config,
+                    account_config=account_config,
+                )
+
+                # Preserve the existing generic and SMC warm-up path.
+                replay.advance(start_dt, allow_trading=False)
 
             equity_curve: list[dict[str, Any]] = []
             all_candles: list[dict[str, Any]] = []

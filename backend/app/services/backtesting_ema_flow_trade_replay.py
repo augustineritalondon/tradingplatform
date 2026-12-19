@@ -79,8 +79,12 @@ class EMAFlowTradeBacktestingReplay:
 
         ema9 = indicators.get("ema9")
         ema20 = indicators.get("ema20")
-        flow_state = (snapshot.get("flow") or {}).get(
-            "flow_state", "NO_FLOW"
+        market_filter = snapshot.get("flow") or {}
+        market_direction = market_filter.get(
+            "market_direction", "UNKNOWN"
+        )
+        is_consolidating = market_filter.get(
+            "is_consolidating", True
         )
 
         open_trade = (
@@ -93,7 +97,8 @@ class EMAFlowTradeBacktestingReplay:
             candle=candle,
             ema9=ema9,
             ema20=ema20,
-            flow_state=flow_state,
+            market_direction=market_direction,
+            is_consolidating=is_consolidating,
             open_trade=open_trade,
         )
 

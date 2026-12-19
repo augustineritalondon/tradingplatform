@@ -55,6 +55,9 @@ class CreateBacktestRunRequest(BaseModel):
     entry_timeframe: str | None = None
     sizing_mode: str | None = None
     fixed_lot_size: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    no_swing_fixed_lot_size: float | None = Field(
+        default=None, gt=0.0, allow_inf_nan=False
+    )
 
 
 @router.get("/metadata")
@@ -88,6 +91,7 @@ def create_backtesting_run(
             entry_timeframe=payload.entry_timeframe,
             sizing_mode=payload.sizing_mode,
             fixed_lot_size=payload.fixed_lot_size,
+            no_swing_fixed_lot_size=payload.no_swing_fixed_lot_size,
         )
     except ValueError as exc:
         raise HTTPException(

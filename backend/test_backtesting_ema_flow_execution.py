@@ -105,7 +105,7 @@ def test_swing_trade_uses_swing_sl_two_r_target_and_sl_wins_ambiguous_bar():
     assert closed["exit_price"] == pytest.approx(99.0)
 
 
-def test_swing_trade_cannot_be_closed_by_opposite_crossover():
+def test_swing_trade_can_be_closed_by_opposite_crossover():
     sim = make_simulator()
     ts = datetime(2026, 12, 1, 10, 5)
     sim.queue_entry(
@@ -118,7 +118,22 @@ def test_swing_trade_cannot_be_closed_by_opposite_crossover():
         },
     )
     sim.process_m1_candle(candle(ts))
-    assert not sim.queue_exit(
+    trade_id = sim.open_trades[0]["trade_id"]
+
+    assert sim.queue_exit(
         signal_timestamp=ts + timedelta(minutes=1),
-        trade_id=sim.open_trades[0]["trade_id"],
+        trade_id=trade_id,
     )
+
+    closed = sim.process_m1_candle(
+        candle(
+            ts + timedelta(minutes=1),
+            o=100.0,
+            h=100.5,
+            l=99.5,
+            c=100.0,
+            spread=10,
+        )
+    )["closed"][0]
+
+    assert closed["exit_reason"] == "OPPOSITE_EMA_CROSSOVER"

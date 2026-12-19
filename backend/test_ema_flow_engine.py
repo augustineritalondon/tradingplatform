@@ -21,10 +21,9 @@ def test_classifies_bullish_h4_flow():
 
     result = analyze_h4_flow(candles)
 
-    assert result["flow_state"] == "BULLISH_FLOW"
+    assert result["market_direction"] == "BULLISH"
     assert result["ema20"] > result["ema50"]
-    assert result["ema20_rising"] is True
-    assert result["ema50_rising"] is True
+    assert result["is_consolidating"] is False
 
 
 def test_classifies_bearish_h4_flow():
@@ -32,10 +31,9 @@ def test_classifies_bearish_h4_flow():
 
     result = analyze_h4_flow(candles)
 
-    assert result["flow_state"] == "BEARISH_FLOW"
+    assert result["market_direction"] == "BEARISH"
     assert result["ema20"] < result["ema50"]
-    assert result["ema20_falling"] is True
-    assert result["ema50_falling"] is True
+    assert result["is_consolidating"] is False
 
 
 def test_returns_no_flow_when_ema_separation_is_compressed():
@@ -43,7 +41,7 @@ def test_returns_no_flow_when_ema_separation_is_compressed():
 
     result = analyze_h4_flow(candles)
 
-    assert result["flow_state"] == "NO_FLOW"
+    assert result["is_consolidating"] is True
     assert result["reason"] == "EMA_SEPARATION_COMPRESSED"
 
 
@@ -52,7 +50,7 @@ def test_returns_no_flow_with_insufficient_h4_history():
 
     result = analyze_h4_flow(candles)
 
-    assert result["flow_state"] == "NO_FLOW"
+    assert result["is_consolidating"] is True
     assert result["reason"] == "INSUFFICIENT_DATA"
 
 
@@ -62,7 +60,7 @@ def test_uses_only_the_closed_candles_supplied_by_caller():
 
     result = analyze_h4_flow(closed_candles)
 
-    assert result["flow_state"] == "BULLISH_FLOW"
+    assert result["market_direction"] == "BULLISH"
     assert result["candles_used"] == 100
     assert result["last_closed_candle_timestamp"] == closed_candles[-1]["timestamp"]
     assert result["last_closed_candle_timestamp"] != forming_candle["timestamp"]

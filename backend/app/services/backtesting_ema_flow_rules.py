@@ -7,7 +7,7 @@ from typing import Any
 
 from app.services.backtesting_clock import TIMEFRAME_MINUTES
 
-FLOW_STATES = {"BULLISH_FLOW", "BEARISH_FLOW", "NO_FLOW"}
+MARKET_DIRECTIONS = {"BULLISH", "BEARISH", "NEUTRAL", "UNKNOWN"}
 EXIT_MODES = {"SWING", "OPPOSITE_CROSSOVER"}
 
 
@@ -82,11 +82,16 @@ class EMAFlowEntryRules:
         candle: dict[str, Any],
         ema9: float | None,
         ema20: float | None,
-        flow_state: str,
+        market_direction: str,
+        is_consolidating: bool,
         open_trade: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if flow_state not in FLOW_STATES:
-            raise ValueError(f"Invalid H4 flow state: {flow_state}")
+        if market_direction not in MARKET_DIRECTIONS:
+            raise ValueError(
+                f"Invalid H4 market direction: {market_direction}"
+            )
+        if not isinstance(is_consolidating, bool):
+            raise ValueError("is_consolidating must be a boolean")
 
         self._update_swings(candle)
 
@@ -122,13 +127,18 @@ class EMAFlowEntryRules:
             if exit_mode not in EXIT_MODES:
                 raise ValueError("open_trade exit_mode must be SWING or OPPOSITE_CROSSOVER")
 
-            if exit_mode == "OPPOSITE_CROSSOVER":
-                if direction == "BUY" and bearish_cross:
-                    exit_signal = "OPPOSITE_EMA_CROSSOVER"
-                elif direction == "SELL" and bullish_cross:
-                    exit_signal = "OPPOSITE_EMA_CROSSOVER"
+            # Opposite EMA crossover closes every trade, including
+            # trades protected by swing-based SL/TP levels.
+            if direction == "BUY" and bearish_cross:
+                exit_signal = "OPPOSITE_EMA_CROSSOVER"
+            elif direction == "SELL" and bullish_cross:
+                exit_signal = "OPPOSITE_EMA_CROSSOVER"
 
-        elif bullish_cross and flow_state == "BULLISH_FLOW":
+        elif (
+            not is_consolidating
+            and market_direction == "BULLISH"
+            and bullish_cross
+        ):
             swing = self.latest_swing_low
             entry_signal = {
                 "direction": "BUY",
@@ -137,7 +147,11 @@ class EMAFlowEntryRules:
                 "swing_reference": dict(swing) if swing else None,
             }
 
-        elif bearish_cross and flow_state == "BEARISH_FLOW":
+        elif (
+            not is_consolidating
+            and market_direction == "BEARISH"
+            and bearish_cross
+        ):
             swing = self.latest_swing_high
             entry_signal = {
                 "direction": "SELL",

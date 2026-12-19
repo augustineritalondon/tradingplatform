@@ -1,6 +1,5 @@
 """Causal, analysis-only historical replay for EMA Flow."""
 
-from collections import deque
 from datetime import date, datetime, timedelta
 import math
 from pathlib import Path
@@ -99,12 +98,11 @@ class EMAFlowBacktestingReplay:
         self.entry_ema20 = _EMA(20)
         self.entry_ema50 = _EMA(50)
 
-        self.h4_ema20_history: deque[float] = deque(maxlen=3)
-        self.h4_ema50_history: deque[float] = deque(maxlen=3)
         self.h4_count = 0
         self.entry_count = 0
         self.flow: dict[str, Any] = {
-            "flow_state": "NO_FLOW",
+            "market_direction": "UNKNOWN",
+            "is_consolidating": True,
             "reason": "INSUFFICIENT_DATA",
             "candles_used": 0,
         }
@@ -117,65 +115,58 @@ class EMAFlowBacktestingReplay:
         self.decision_count = 0
 
     def _update_h4(self, candle: dict[str, Any]) -> None:
+        """Classify H4 using EMA20/EMA50 position and ATR separation only."""
         self.h4_count += 1
+
         ema20 = self.h4_ema20.update(candle)
         ema50 = self.h4_ema50.update(candle)
         atr = self.h4_atr14.update(candle)
-
-        if ema20 is not None:
-            self.h4_ema20_history.append(ema20)
-        if ema50 is not None:
-            self.h4_ema50_history.append(ema50)
 
         if (
             self.h4_count < 52
             or ema20 is None
             or ema50 is None
             or atr is None
+            or not all(math.isfinite(v) for v in (ema20, ema50, atr))
             or atr <= 0
-            or len(self.h4_ema20_history) < 3
-            or len(self.h4_ema50_history) < 3
         ):
             self.flow = {
-                "flow_state": "NO_FLOW",
-                "reason": "INSUFFICIENT_DATA",
+                "market_direction": "UNKNOWN",
+                "is_consolidating": True,
+                "reason": "INSUFFICIENT_OR_INVALID_DATA",
                 "candles_used": self.h4_count,
                 "minimum_candles_required": 52,
                 "last_closed_candle_timestamp": candle.get("timestamp"),
             }
             return
 
-        e20 = list(self.h4_ema20_history)
-        e50 = list(self.h4_ema50_history)
         separation = abs(ema20 - ema50) / atr
-        e20_rising = e20[-1] > e20[-2] > e20[-3]
-        e20_falling = e20[-1] < e20[-2] < e20[-3]
-        e50_rising = e50[-1] > e50[-2] > e50[-3]
-        e50_falling = e50[-1] < e50[-2] < e50[-3]
 
-        state = "NO_FLOW"
-        reason = "SLOPES_NOT_ALIGNED"
-        if separation < self.minimum_separation_atr:
+        if ema20 > ema50:
+            direction = "BULLISH"
+        elif ema20 < ema50:
+            direction = "BEARISH"
+        else:
+            direction = "NEUTRAL"
+
+        is_consolidating = separation < self.minimum_separation_atr
+
+        if is_consolidating:
             reason = "EMA_SEPARATION_COMPRESSED"
-        elif ema20 > ema50 and e20_rising and e50_rising:
-            state = "BULLISH_FLOW"
-            reason = "BULLISH_ALIGNMENT_AND_SLOPES"
-        elif ema20 < ema50 and e20_falling and e50_falling:
-            state = "BEARISH_FLOW"
-            reason = "BEARISH_ALIGNMENT_AND_SLOPES"
+        elif direction == "NEUTRAL":
+            reason = "EMA_VALUES_EQUAL"
+        else:
+            reason = "EMA_DIRECTION_CONFIRMED"
 
         self.flow = {
-            "flow_state": state,
+            "market_direction": direction,
+            "is_consolidating": is_consolidating,
             "reason": reason,
             "ema20": ema20,
             "ema50": ema50,
             "atr14": atr,
             "separation_atr": separation,
             "minimum_separation_atr": self.minimum_separation_atr,
-            "ema20_rising": e20_rising,
-            "ema20_falling": e20_falling,
-            "ema50_rising": e50_rising,
-            "ema50_falling": e50_falling,
             "last_closed_candle_timestamp": candle.get("timestamp"),
             "candles_used": self.h4_count,
         }
@@ -242,11 +233,15 @@ class EMAFlowBacktestingReplay:
             self._update_entry(candle)
             self.decision_count += 1
 
-            allowed = {
-                "BULLISH_FLOW": "BUY_ONLY",
-                "BEARISH_FLOW": "SELL_ONLY",
-                "NO_FLOW": "NO_NEW_ENTRIES",
-            }.get(self.flow.get("flow_state"), "NO_NEW_ENTRIES")
+            direction = self.flow.get("market_direction")
+            consolidating = self.flow.get("is_consolidating", True)
+
+            if consolidating or direction not in ("BULLISH", "BEARISH"):
+                allowed = "NO_NEW_ENTRIES"
+            elif direction == "BULLISH":
+                allowed = "BUY_ONLY"
+            else:
+                allowed = "SELL_ONLY"
 
             snapshot = {
                 "timestamp": close_time,
@@ -336,13 +331,26 @@ def run_ema_flow_historical_replay(
         "decision_count": total_decisions,
         "returned_points": len(points),
         "flow_summary": {
-            "flow_state": replay.flow.get("flow_state"),
-            "allowed_direction": {
-                "BULLISH_FLOW": "BUY_ONLY",
-                "BEARISH_FLOW": "SELL_ONLY",
-                "NO_FLOW": "NO_NEW_ENTRIES",
-            }.get(replay.flow.get("flow_state"), "NO_NEW_ENTRIES"),
-            "last_closed_h4_timestamp": replay.flow.get("last_closed_candle_timestamp"),
+            "market_direction": replay.flow.get("market_direction"),
+            "is_consolidating": replay.flow.get("is_consolidating", True),
+            "separation_atr": replay.flow.get("separation_atr"),
+            "minimum_separation_atr": replay.flow.get(
+                "minimum_separation_atr"
+            ),
+            "allowed_direction": (
+                "NO_NEW_ENTRIES"
+                if replay.flow.get("is_consolidating", True)
+                or replay.flow.get("market_direction")
+                not in ("BULLISH", "BEARISH")
+                else (
+                    "BUY_ONLY"
+                    if replay.flow.get("market_direction") == "BULLISH"
+                    else "SELL_ONLY"
+                )
+            ),
+            "last_closed_h4_timestamp": replay.flow.get(
+                "last_closed_candle_timestamp"
+            ),
         },
         "points": [
             {
